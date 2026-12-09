@@ -2,14 +2,43 @@
 
 A central AI software factory for Claude Code. One plugin, any project: kiln holds the agents, skills and process; each project keeps its own handbook (the `## Kiln` section of its `CLAUDE.md`).
 
-## Use it in a project
+## Install
+
+You need [Claude Code](https://claude.com/claude-code) and git. `gh` is only needed if you want kiln to open PRs.
+
+In any project, inside Claude Code:
 
 ```
 /plugin marketplace add themid6t/kiln
 /plugin install kiln@kiln
-/kiln:init                     # once per project: writes the handbook section
-/kiln:run add rate limiting to the login endpoint
 ```
+
+Pin a version with `/plugin marketplace add themid6t/kiln#v0.3.0`. Update later with `claude plugin update kiln@kiln`.
+
+## Quick start
+
+```
+/kiln:init                                   # once per project: writes the handbook
+/kiln:run add rate limiting to the login endpoint
+/kiln:learn the builder forgot to run migrations   # turn a mistake into a check
+```
+
+`/kiln:init` adds a section like this to the project's `CLAUDE.md`, which every agent reads first:
+
+```
+## Kiln
+- build: npm run build
+- lint: npm run lint
+- test: npm test
+- run: npm run dev, then open http://localhost:3000
+- protected: migrations/, .github/
+- credentials: ANTHROPIC_API_KEY   # names only, never values
+- live-check: none
+- autonomy: plan-approval          # or: high (no stop after planning)
+- pr: no                           # or: yes (push and open a PR at the end)
+```
+
+Small changes take the fast lane (builder, then verifier). Bigger ones are planned first and wait for your approval unless `autonomy: high`. Kiln never merges, force-pushes or deploys.
 
 ## The line
 
@@ -65,3 +94,7 @@ A project can override any kiln agent by putting a file with the same name in it
 ## Credits
 
 Ideas (no code copied) from [superpowers](https://github.com/obra/superpowers), [pstack](https://github.com/cursor/plugins/tree/main/pstack), [gstack](https://github.com/garrytan/gstack), [BMAD-METHOD](https://github.com/bmad-code-org/BMAD-METHOD), [spec-kit](https://github.com/github/spec-kit) and Anthropic's engineering posts.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

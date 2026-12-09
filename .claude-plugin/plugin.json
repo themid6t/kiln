@@ -2,5 +2,17 @@
   "name": "kiln",
   "description": "Central AI software factory: shared agents, skills and pipelines for all projects.",
   "version": "0.3.0",
-  "author": { "name": "themid6t" }
+  "author": {
+    "name": "themid6t"
+  },
+  "homepage": "https://github.com/themid6t/kiln",
+  "repository": "https://github.com/themid6t/kiln",
+  "license": "MIT",
+  "keywords": [
+    "agents",
+    "software-factory",
+    "workflow",
+    "tdd",
+    "code-review"
+  ]
 }
