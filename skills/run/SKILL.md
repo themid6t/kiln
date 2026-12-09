@@ -30,6 +30,8 @@ Task: $ARGUMENTS
 ## 3. Build
 For each task, spawn a fresh `kiln:builder` with the plan path, the task number and the slug. Tasks run in plan order, one at a time, except: tasks whose `Depends on` are all done and whose `Files` don't overlap may run at the same time, each builder spawned with `isolation: "worktree"`; merge their branches back in task order, and if a merge conflicts, abort it and redo that task alone on the main branch. If a builder reports it couldn't pass its check, stop and bring it to the user. If a builder changed behaviour but shows no failing test from before its change, send the task back once.
 
+Full lane only: after the last task, spawn `kiln:comment-trimmer` with the base commit, so the verifier and reviewer see the trimmed code.
+
 ## 4. Verify and review
 Spawn `kiln:verifier` with the base commit and the plan path. In the full lane, spawn `kiln:reviewer` with the same at the same time: both are read-only.
 

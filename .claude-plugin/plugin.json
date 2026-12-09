@@ -1,7 +1,7 @@
 {
   "name": "kiln",
   "description": "Central AI software factory: shared agents, skills and pipelines for all projects.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": {
     "name": "themid6t"
   },

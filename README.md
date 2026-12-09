@@ -43,11 +43,11 @@ Small changes take the fast lane (builder, then verifier). Bigger ones are plann
 ## The line
 
 ```
-/kiln:run ─► lane? ─ fast ─► builder ──────────────────────────────► verifier ───────────► record ─► hand over
-                  └─ full ─► scout ─► planner ─► you approve ─► builder ×N ─► verifier ┐
-                                                  (independent tasks in parallel)        ├─► record ─► hand over
-                                                                                  reviewer ┘
-                                    fix: one builder with all findings, max 2 rounds ◄──┘
+fast lane:  builder ─► verifier ─► record ─► hand over
+
+full lane:  scout ─► planner ─► you approve ─► builder ×N ─► comment-trimmer ─┬─► verifier ─┬─► record ─► hand over
+                                    (independent tasks in parallel)            └─► reviewer ─┘
+                                                                    fix: one builder, max 2 rounds
 ```
 
 The main session is the foreman (`skills/run`). Agents never call each other; they hand work over through files in `.kiln/<slug>/` (plan, progress), and every agent returns a short summary.
@@ -59,6 +59,7 @@ The main session is the foreman (`skills/run`). Agents never call each other; th
 | `builder` | Does one task test-first, commits it | sonnet | yes |
 | `verifier` | Runs build, lint, tests and a real repro; PASS/FAIL with evidence | sonnet | no |
 | `reviewer` | Reviews the whole diff: spec gaps, bugs, needless code; SHIP/FIX | opus | no |
+| `comment-trimmer` | Removes comments that add nothing from the changed lines; keeps the *why* | sonnet | comments only |
 
 | Skill | Used by | Purpose |
 |---|---|---|
