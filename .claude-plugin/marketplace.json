@@ -1,0 +1,7 @@
+{
+  "name": "kiln",
+  "owner": { "name": "themid6t" },
+  "plugins": [
+    { "name": "kiln", "source": "./", "description": "Central AI software factory agents and skills." }
+  ]
+}
