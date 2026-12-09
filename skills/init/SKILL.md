@@ -19,6 +19,8 @@ Give kiln's agents the handbook they read before every task.
 - test: <command>
 - run: <how to see the app working: start command, URL, or CLI example>
 - protected: <paths agents must not edit, or "none">
+- credentials: <env var names live checks need, e.g. ANTHROPIC_API_KEY, or "none">  # names only, never values
+- live-check: <one cheap command that calls the real external service, or "none">
 - autonomy: plan-approval   # or: high (no stop after planning)
 - pr: no                    # or: yes (push the branch and open a PR at the end)
 ```

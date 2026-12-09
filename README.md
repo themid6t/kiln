@@ -14,10 +14,11 @@ A central AI software factory for Claude Code. One plugin, any project: kiln hol
 ## The line
 
 ```
-/kiln:run ─► lane? ─ fast ─────────────────────► builder ─► verifier ─► hand over
-                  └─ full ─► scout ─► planner ─► you approve ─► builder ×N ─► verifier ─► reviewer ─► hand over
-                                                                    ▲             │            │
-                                                                    └── fix (max 2 rounds) ◄───┘
+/kiln:run ─► lane? ─ fast ─► builder ──────────────────────────────► verifier ───────────► record ─► hand over
+                  └─ full ─► scout ─► planner ─► you approve ─► builder ×N ─► verifier ┐
+                                                  (independent tasks in parallel)        ├─► record ─► hand over
+                                                                                  reviewer ┘
+                                    fix: one builder with all findings, max 2 rounds ◄──┘
 ```
 
 The main session is the foreman (`skills/run`). Agents never call each other; they hand work over through files in `.kiln/<slug>/` (plan, progress), and every agent returns a short summary.
@@ -37,17 +38,27 @@ The main session is the foreman (`skills/run`). Agents never call each other; th
 | `/kiln:learn` | you | Turns a correction into a check, test or handbook line |
 | `tdd`, `root-cause`, `prove-it` | builder, verifier | Short working rules, preloaded into those agents |
 
+## Using it well
+
+- **Install kiln in each project** (`/plugin install kiln@kiln`) rather than imitating its agents with general-purpose ones: only installed agents get their model, their read-only tool limits and their preloaded skills.
+- **Start full-lane runs in a fresh session** (`/clear`, or headless `claude -p "/kiln:run ..."`). The foreman's context is re-read every turn; in the first test build, a long chat made the foreman cost more than all the agents together.
+- **Give ad-hoc helpers a model.** Research or one-off subagents you spawn outside kiln inherit the session's model; Sonnet is usually enough.
+- **Keep secrets out of agent context.** Log in yourself (`! ant auth login`) or export keys in your shell; the handbook lists only the variable *names* (`credentials:`), and agents never read the values.
+
 ## Token budget
 
 - Strong models only where judgment pays off: opus plans and reviews (short outputs), sonnet builds, haiku scouts.
 - Fast lane skips scout, planner and reviewer for small changes.
 - Fresh builder per task, so context never piles up; agents pass paths, not file contents.
-- Review once on the whole diff, not per task. Fix loops stop after 2 rounds.
+- Review once on the whole diff, in parallel with the verifier. One builder fixes all findings per round; at most 2 rounds.
+- Plans stay under 150 lines, and each builder reads only its own task.
 - Skills are a few dozen lines each and only preloaded into the agents that use them.
 
 ## Releasing a change to kiln
 
 Projects only pick up a new version when `version` in `.claude-plugin/plugin.json` goes up. Bump it on every release, then run `claude plugin update kiln@kiln` in a project.
+
+Each run leaves `.kiln/<slug>/record.md` (stages, models, tokens, fix rounds), also used as the PR body.
 
 A project can override any kiln agent by putting a file with the same name in its own `.claude/agents/`.
 
