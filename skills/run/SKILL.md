@@ -25,7 +25,7 @@ Task: $ARGUMENTS
 3. Show the user the plan's goal, tasks and open questions. Wait for approval, unless the handbook says `autonomy: high` or the user asked you to run without stopping.
 
 ## 3. Build
-For each task in order, spawn a fresh `kiln:builder` with the plan path, the task number and the slug. One task at a time. If a builder reports it couldn't pass its check, stop and bring it to the user.
+For each task in order, spawn a fresh `kiln:builder` with the plan path, the task number and the slug. One task at a time. If a builder reports it couldn't pass its check, stop and bring it to the user. If a builder changed behaviour but shows no failing test from before its change, send the task back once.
 
 ## 4. Verify
 Spawn `kiln:verifier` with the base commit and the plan path.
