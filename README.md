@@ -13,7 +13,15 @@ In any project, inside Claude Code:
 /plugin install kiln@kiln
 ```
 
-Pin a version with `/plugin marketplace add themid6t/kiln#v0.3.0`. Update later with `claude plugin update kiln@kiln`.
+### Updating
+
+Claude Code doesn't auto-update third-party plugins, so an installed kiln stays on its version until you update it:
+
+- **Once:** `claude plugin update kiln@kiln`, then restart Claude Code. Or open `/plugin`, go to **Installed**, select kiln and update it.
+- **Automatically:** open `/plugin`, go to the **Marketplaces** tab, select `kiln` and choose **Enable auto-update**.
+- **Pinned:** `/plugin marketplace add themid6t/kiln#v0.4.0` keeps you on that release. To move, re-add with a newer tag, or without one to track the latest.
+
+`claude plugin list` shows the version you have.
 
 ## Quick start
 
