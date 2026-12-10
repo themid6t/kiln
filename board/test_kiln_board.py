@@ -135,7 +135,7 @@ def test_status_post_then_patch(tmp_path):
 
 
 GIT_READ = ["Bash(git status:*)", "Bash(git ls-files:*)"]
-HOME_ALLOW = [str(Path.home() / x) for x in (".local/bin", ".local/share/uv", ".gitconfig")]
+HOME_ALLOW = [str(Path.home() / x) for x in (".local/bin", ".local/share/uv")]
 SANDBOX = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
                       "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org"]},
                       "filesystem": {"denyRead": ["~/"], "allowRead": HOME_ALLOW}}}
@@ -300,6 +300,8 @@ class World:
             live.append(a[a.index("--add-label") + 1])
         if a[:3] == ["gh", "repo", "view"]:
             return "main\n"
+        if a[-2:-1] == ["config"] and a[-1] in ("user.name", "user.email"):
+            return {"user.name": "Ann", "user.email": "ann@x.io"}[a[-1]] + "\n"
         if "rev-parse" in a:
             return self.head + "\n"
         if "show" in a:
@@ -348,10 +350,13 @@ def test_claim_precedes_everything(tmp_path):
     clone, wt = str(tmp_path / "clone"), str(w.wt())
     assert not any("worktree" in c for c in calls)
     steps = [["git", "init", "-q", wt],
+             ["git", "-C", wt, "config", "user.name", "Ann"],
+             ["git", "-C", wt, "config", "user.email", "ann@x.io"],
              ["git", "-C", wt, "fetch", "--no-tags", "-q", clone,
               "+refs/remotes/origin/main:refs/remotes/origin/main"],
              ["git", "-C", wt, "switch", "-q", "-c", "kiln/issue-5", "origin/main"],
              ["git", "-C", wt, "rev-parse", "HEAD"]]
+    assert ["git", "-C", clone, "config", "user.name"] in calls
     assert not any(c[:2] == ["git", "clone"] for c in calls)
     assert [calls.index(c) for c in steps] == sorted(calls.index(c) for c in steps)
     assert kb.load_state(w.cfg.state_dir)["o/r#5"]["head"] == "abc"
@@ -1182,3 +1187,34 @@ def test_startup_sweep_removes_only_old_kb_dirs(tmp_path):
         os.utime(p, (t, t))
     kb.sweep_tmp(tmp_path)
     assert not old.exists() and new.exists() and other.exists()
+
+
+def test_runs_never_read_the_global_gitconfig(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    w.f.procs[0].code = 0
+    w.reap()
+    kb.shutil.rmtree(w.wt())
+    planned(w)
+    w.issues["kiln"] = []
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    assert len(w.f.envs) == 2
+    for env in w.f.envs:
+        assert (env["GIT_CONFIG_GLOBAL"], env["GIT_CONFIG_NOSYSTEM"]) == ("/dev/null", "1")
+
+
+def test_unset_identity_key_is_skipped(tmp_path):
+    w = World(tmp_path)
+    base = w.handler
+
+    def h(a):
+        if a[-1] == "user.email" and a[-2] == "config":
+            raise kb.RunError(a, "")
+        return base(a)
+    w.f.handler = h
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    assert ["git", "-C", str(w.wt()), "config", "user.name", "Ann"] in w.f.calls
+    assert not any(c[-3:-1] == ["config", "user.email"] for c in w.f.calls)

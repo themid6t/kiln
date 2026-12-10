@@ -180,7 +180,7 @@ GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge"
 # there and Linux caps socket paths at 108 bytes); never fall back
 # The build stage auto-allows sandboxed Bash (the sandbox is its boundary); deny rules still apply.
 # $HOME is unreadable to Bash except the work dir, the private tmp and the tool dirs uv needs.
-HOME_READ = (".local/bin", ".local/share/uv", ".gitconfig")  # uv, its pythons, commit identity
+HOME_READ = (".local/bin", ".local/share/uv")  # uv and its pythons
 
 
 def sandbox_settings(cfg, auto_allow=False, wd=None, tmp=None):
@@ -198,7 +198,8 @@ def sandbox_settings(cfg, auto_allow=False, wd=None, tmp=None):
 def spawn_env(kind):
     """A short private TMPDIR per run; the build's package caches live in it and die with it."""
     t = tempfile.mkdtemp(prefix="kb-", dir="/tmp")
-    env = {**os.environ, "TMPDIR": t}
+    # runs never read ~/.gitconfig (it can hold credentials); the author identity is in the work clone
+    env = {**os.environ, "TMPDIR": t, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
     if kind == "build":
         env.update(UV_CACHE_DIR=f"{t}/uv", XDG_CACHE_HOME=f"{t}/cache", npm_config_cache=f"{t}/npm")
     return env
@@ -493,6 +494,13 @@ def start_plan(runner, cfg, st, repo, issue):
         # clone comes along, and its .git is inside the work dir
         runner.run(["git", "init", "-q", str(wt)])
         g = ["git", "-C", str(wt)]
+        for key in ("user.name", "user.email"):  # resolves the user's global config too
+            try:
+                val = runner.run(["git", "-C", str(clone), "config", key]).strip()
+            except RunError:  # unset
+                continue
+            if val:
+                runner.run(g + ["config", key, val])
         runner.run(g + ["fetch", "--no-tags", "-q", str(clone),
                         f"+refs/remotes/origin/{default}:refs/remotes/origin/{default}"])
         runner.run(g + ["switch", "-q", "-c", branch, f"origin/{default}"])
