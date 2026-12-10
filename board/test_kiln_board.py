@@ -135,8 +135,10 @@ def test_status_post_then_patch(tmp_path):
 
 
 GIT_READ = ["Bash(git status:*)", "Bash(git ls-files:*)"]
+HOME_ALLOW = [str(Path.home() / x) for x in (".local/bin", ".local/share/uv", ".gitconfig")]
 SANDBOX = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
-                      "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org"]}}}
+                      "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org"]},
+                      "filesystem": {"denyRead": ["~/"], "allowRead": HOME_ALLOW}}}
 SAFE_BUILD = ["--setting-sources", "project", "--settings", json.dumps(
     {"sandbox": {**SANDBOX["sandbox"], "autoAllowBashIfSandboxed": True}})]
 SAFE = ["--setting-sources", "project", "--settings", json.dumps(SANDBOX)]
@@ -198,17 +200,37 @@ def test_spawn_sets_short_private_tmpdir_removed_on_reap_and_needs_sandbox_tools
     assert "install bubblewrap and socat" in w2.status_text()
 
 
-def test_spawn_gives_both_stages_a_per_repo_package_cache(tmp_path):
+def test_sandbox_hides_home_except_workdir_private_tmp_and_tools(tmp_path):
+    cfg = kb.Config(Path("/k"), {}, 60, 2, tmp_path, 7878, None)
+    for kind in ("plan", "build"):
+        argv = kb.claude_argv(cfg, "P", "", kind, "/w/o-r-5", "/tmp/kb-x")
+        fs = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]
+        want = {"denyRead": ["~/"], "allowRead": ["/w/o-r-5", "/tmp/kb-x", *HOME_ALLOW]}
+        # the build's package caches sit directly in the private tmp, outside the sandbox's own subdir
+        assert fs == ({**want, "allowWrite": ["/tmp/kb-x"]} if kind == "build" else want)
+
+
+def test_only_the_build_gets_a_private_package_cache_and_nobody_a_shared_one(tmp_path):
     w = World(tmp_path)
     w.issues["kiln"] = [issue()]
     w.poll()
-    c = w.cfg.state_dir / "cache" / "o-r"
-    assert c.is_dir()
-    env = w.f.envs[0]
+    t = w.f.envs[0]["TMPDIR"]
+    assert not any(str(w.f.envs[0].get(k, "")).startswith(t)
+                   for k in ("UV_CACHE_DIR", "XDG_CACHE_HOME", "npm_config_cache"))
+    w.f.procs[0].code = 0
+    w.reap()  # no result: the plan fails, which frees the slot
+    kb.shutil.rmtree(w.wt())
+    planned(w)
+    w.issues["kiln"] = []
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    env = w.f.envs[-1]
+    t = env["TMPDIR"]
     assert (env["UV_CACHE_DIR"], env["XDG_CACHE_HOME"], env["npm_config_cache"]) == (
-        str(c / "uv"), str(c), str(c / "npm"))
-    argv = w.f.spawned[0][0]
-    assert argv[argv.index("--add-dir") + 1] == str(c)
+        f"{t}/uv", f"{t}/cache", f"{t}/npm")
+    assert not (w.cfg.state_dir / "cache").exists()
+    assert all("--add-dir" not in a for a, _, _ in w.f.spawned)
+    assert not hasattr(kb, "cache_dir")
 
 
 def test_allowed_domains_config_default_and_override(tmp_path):
@@ -354,7 +376,7 @@ def test_claude_argv_is_fixed(tmp_path):
     w.issues["kiln"] = [issue()]
     w.poll()
     argv, cwd, log = w.f.spawned[0]
-    assert argv == kb.claude_argv(w.cfg, "/kiln:run --plan-only issue-5", HANDBOOK, "plan", w.cfg.state_dir / "cache" / "o-r")
+    assert argv == kb.claude_argv(w.cfg, "/kiln:run --plan-only issue-5", HANDBOOK, "plan", w.wt(), w.f.envs[0]["TMPDIR"])
     assert cwd == w.wt()
     assert log == w.cfg.state_dir / "logs" / "o-r-5-plan.log"
     lists = [c for c in w.f.calls if c[:3] == ["gh", "issue", "list"]]
@@ -522,7 +544,7 @@ def test_approved_builds_then_opens_pr(tmp_path):
     w.issues["kiln:approved"] = [approved()]
     w.poll()
     argv, cwd, log = w.f.spawned[0]
-    assert argv == kb.claude_argv(w.cfg, "/kiln:run --from-plan issue-5", HANDBOOK, "build", w.cfg.state_dir / "cache" / "o-r")
+    assert argv == kb.claude_argv(w.cfg, "/kiln:run --from-plan issue-5", HANDBOOK, "build", w.wt(), w.f.envs[0]["TMPDIR"])
     assert cwd == w.wt() and log.name == "o-r-5-build.log"
     assert added(w.edits()[0]) == "kiln:building" and w.edits()[0][-1] == "kiln:waiting,kiln:approved"
     (d / "result").write_text("done\n")

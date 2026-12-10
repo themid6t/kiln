@@ -179,25 +179,29 @@ GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge"
 # Bash may only write inside the work dir (and $TMPDIR, a short private dir: sandbox sockets live
 # there and Linux caps socket paths at 108 bytes); never fall back
 # The build stage auto-allows sandboxed Bash (the sandbox is its boundary); deny rules still apply.
-def sandbox_settings(cfg, auto_allow=False):
+# $HOME is unreadable to Bash except the work dir, the private tmp and the tool dirs uv needs.
+HOME_READ = (".local/bin", ".local/share/uv", ".gitconfig")  # uv, its pythons, commit identity
+
+
+def sandbox_settings(cfg, auto_allow=False, wd=None, tmp=None):
+    allow = [str(p) for p in (wd, tmp) if p] + [str(Path.home() / p) for p in HOME_READ]
     sb = {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
-          "network": {"allowedDomains": cfg.allowed_domains}}
+          "network": {"allowedDomains": cfg.allowed_domains},
+          "filesystem": {"denyRead": ["~/"], "allowRead": allow}}
     if auto_allow:
         sb["autoAllowBashIfSandboxed"] = True
+        if tmp:  # the build's package caches sit in tmp itself, not in the sandbox's own subdir
+            sb["filesystem"]["allowWrite"] = [str(tmp)]
     return json.dumps({"sandbox": sb})
 
 
-def cache_dir(cfg, repo):
-    """Per-repo package cache, writable from the sandbox (uv and npm caches live under it)."""
-    c = cfg.state_dir / "cache" / repo.replace("/", "-")
-    c.mkdir(parents=True, exist_ok=True)
-    return c
-
-
-def spawn_env(cache):
-    return {**os.environ, "TMPDIR": tempfile.mkdtemp(prefix="kb-", dir="/tmp"),
-            "UV_CACHE_DIR": str(cache / "uv"), "XDG_CACHE_HOME": str(cache),
-            "npm_config_cache": str(cache / "npm")}
+def spawn_env(kind):
+    """A short private TMPDIR per run; the build's package caches live in it and die with it."""
+    t = tempfile.mkdtemp(prefix="kb-", dir="/tmp")
+    env = {**os.environ, "TMPDIR": t}
+    if kind == "build":
+        env.update(UV_CACHE_DIR=f"{t}/uv", XDG_CACHE_HOME=f"{t}/cache", npm_config_cache=f"{t}/npm")
+    return env
 
 
 def need_sandbox(cfg):
@@ -207,15 +211,13 @@ def need_sandbox(cfg):
 NEVER = ("Bash(git push:*)", "Bash(git config:*)", "Bash(git remote:*)")
 
 
-def claude_argv(cfg, prompt, handbook_text, kind, cache=None):
+def claude_argv(cfg, prompt, handbook_text, kind, wd=None, tmp=None):
     """kind is "plan" (read-only git, no handbook commands) or "build"."""
     if cfg.claude_args is not None:
         return ["claude", "-p", prompt, *cfg.claude_args]
     base = ["claude", "-p", prompt, "--plugin-dir", str(cfg.plugin_dir),
             "--permission-mode", "acceptEdits", "--setting-sources", "project",
-            "--settings", sandbox_settings(cfg, kind == "build")]
-    if cache:
-        base += ["--add-dir", str(cache)]
+            "--settings", sandbox_settings(cfg, kind == "build", wd, tmp)]
     if kind == "plan":
         return base + ["--allowedTools", *(f"Bash(git {c}:*)" for c in GIT_PLAN)]
     allowed = [f"Bash(git {c}:*)" for c in GIT_BUILD]
@@ -477,11 +479,11 @@ def start_plan(runner, cfg, st, repo, issue):
         write_request(d / "request.md", issue["title"], issue["body"] or "")
         for stale in ("stage", "result"):
             (d / stale).unlink(missing_ok=True)
-        cache = cache_dir(cfg, repo)
-        argv = claude_argv(cfg, f"/kiln:run --plan-only {slug}", handbook_text(runner, clone, default), "plan", cache)
-        log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-plan.log"
-        env = spawn_env(cache)
+        env = spawn_env("plan")
         try:
+            argv = claude_argv(cfg, f"/kiln:run --plan-only {slug}", handbook_text(runner, clone, default),
+                               "plan", wt, env["TMPDIR"])
+            log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-plan.log"
             proc = runner.spawn(argv, wt, log_path, env)
         except BaseException:
             shutil.rmtree(env["TMPDIR"], ignore_errors=True)
@@ -520,11 +522,11 @@ def start_build(runner, cfg, st, repo, issue):
             (d / stale).unlink(missing_ok=True)
         clone = cfg.repos[repo]
         default = default_branch(runner, repo)
-        cache = cache_dir(cfg, repo)
-        argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default), "build", cache)
-        log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-build.log"
-        env = spawn_env(cache)
+        env = spawn_env("build")
         try:
+            argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default),
+                               "build", wt, env["TMPDIR"])
+            log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-build.log"
             proc = runner.spawn(argv, wt, log_path, env)
         except BaseException:
             shutil.rmtree(env["TMPDIR"], ignore_errors=True)
