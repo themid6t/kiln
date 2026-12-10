@@ -53,6 +53,9 @@ class Runner:
                                 stdin=subprocess.DEVNULL, env=env)
 
 
+DEFAULT_DOMAINS = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
+
+
 @dataclass
 class Config:
     plugin_dir: Path
@@ -63,6 +66,7 @@ class Config:
     port: int
     claude_args: list | None
     allowed_users: list = field(default_factory=list)  # may label without repo write access
+    allowed_domains: list = field(default_factory=lambda: list(DEFAULT_DOMAINS))
 
 
 def load_config(path):
@@ -84,6 +88,7 @@ def load_config(path):
         port=raw.get("port", 7878),
         claude_args=raw.get("claude_args"),
         allowed_users=raw.get("allowed_users", []),
+        allowed_domains=raw.get("allowed_domains", list(DEFAULT_DOMAINS)),
     )
 
 
@@ -173,12 +178,23 @@ GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge"
              "rev-parse", "ls-files", "restore")
 # Bash may only write inside the work dir (and $TMPDIR, a short private dir: sandbox sockets live
 # there and Linux caps socket paths at 108 bytes); never fall back
-SANDBOX = json.dumps({"sandbox": {"enabled": True, "allowUnsandboxedCommands": False,
-                                  "failIfUnavailable": True}})
+def sandbox_settings(cfg):
+    return json.dumps({"sandbox": {"enabled": True, "allowUnsandboxedCommands": False,
+                                   "failIfUnavailable": True,
+                                   "network": {"allowedDomains": cfg.allowed_domains}}})
 
 
-def spawn_env():
-    return {**os.environ, "TMPDIR": tempfile.mkdtemp(prefix="kb-", dir="/tmp")}
+def cache_dir(cfg, repo):
+    """Per-repo package cache, writable from the sandbox (uv and npm caches live under it)."""
+    c = cfg.state_dir / "cache" / repo.replace("/", "-")
+    c.mkdir(parents=True, exist_ok=True)
+    return c
+
+
+def spawn_env(cache):
+    return {**os.environ, "TMPDIR": tempfile.mkdtemp(prefix="kb-", dir="/tmp"),
+            "UV_CACHE_DIR": str(cache / "uv"), "XDG_CACHE_HOME": str(cache),
+            "npm_config_cache": str(cache / "npm")}
 
 
 def need_sandbox(cfg):
@@ -188,13 +204,15 @@ def need_sandbox(cfg):
 NEVER = ("Bash(git push:*)", "Bash(git config:*)", "Bash(git remote:*)")
 
 
-def claude_argv(cfg, prompt, handbook_text, kind):
+def claude_argv(cfg, prompt, handbook_text, kind, cache=None):
     """kind is "plan" (read-only git, no handbook commands) or "build"."""
     if cfg.claude_args is not None:
         return ["claude", "-p", prompt, *cfg.claude_args]
     base = ["claude", "-p", prompt, "--plugin-dir", str(cfg.plugin_dir),
             "--permission-mode", "acceptEdits", "--setting-sources", "project",
-            "--settings", SANDBOX]
+            "--settings", sandbox_settings(cfg)]
+    if cache:
+        base += ["--add-dir", str(cache)]
     if kind == "plan":
         return base + ["--allowedTools", *(f"Bash(git {c}:*)" for c in GIT_PLAN)]
     allowed = [f"Bash(git {c}:*)" for c in GIT_BUILD]
@@ -456,9 +474,10 @@ def start_plan(runner, cfg, st, repo, issue):
         write_request(d / "request.md", issue["title"], issue["body"] or "")
         for stale in ("stage", "result"):
             (d / stale).unlink(missing_ok=True)
-        argv = claude_argv(cfg, f"/kiln:run --plan-only {slug}", handbook_text(runner, clone, default), "plan")
+        cache = cache_dir(cfg, repo)
+        argv = claude_argv(cfg, f"/kiln:run --plan-only {slug}", handbook_text(runner, clone, default), "plan", cache)
         log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-plan.log"
-        env = spawn_env()
+        env = spawn_env(cache)
         try:
             proc = runner.spawn(argv, wt, log_path, env)
         except BaseException:
@@ -498,9 +517,10 @@ def start_build(runner, cfg, st, repo, issue):
             (d / stale).unlink(missing_ok=True)
         clone = cfg.repos[repo]
         default = default_branch(runner, repo)
-        argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default), "build")
+        cache = cache_dir(cfg, repo)
+        argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default), "build", cache)
         log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-build.log"
-        env = spawn_env()
+        env = spawn_env(cache)
         try:
             proc = runner.spawn(argv, wt, log_path, env)
         except BaseException:

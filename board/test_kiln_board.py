@@ -135,7 +135,8 @@ def test_status_post_then_patch(tmp_path):
 
 
 GIT_READ = ["Bash(git status:*)", "Bash(git ls-files:*)"]
-SANDBOX = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True}}
+SANDBOX = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
+                      "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]}}}
 SAFE = ["--setting-sources", "project", "--settings", json.dumps(SANDBOX)]
 
 
@@ -192,6 +193,30 @@ def test_spawn_sets_short_private_tmpdir_removed_on_reap_and_needs_sandbox_tools
     w2.poll()
     assert w2.f.spawned == [] and added(w2.edits()[-1]) == "kiln:needs-you"
     assert "install bubblewrap and socat" in w2.status_text()
+
+
+def test_spawn_gives_both_stages_a_per_repo_package_cache(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    c = w.cfg.state_dir / "cache" / "o-r"
+    assert c.is_dir()
+    env = w.f.envs[0]
+    assert (env["UV_CACHE_DIR"], env["XDG_CACHE_HOME"], env["npm_config_cache"]) == (
+        str(c / "uv"), str(c), str(c / "npm"))
+    argv = w.f.spawned[0][0]
+    assert argv[argv.index("--add-dir") + 1] == str(c)
+
+
+def test_allowed_domains_config_default_and_override(tmp_path):
+    f = tmp_path / "b.toml"
+    f.write_text('plugin_dir="/k"\n[repos]\n"o/r"="/c"\n')
+    assert kb.load_config(f).allowed_domains == ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
+    f.write_text('plugin_dir="/k"\nallowed_domains=["a.b"]\n[repos]\n"o/r"="/c"\n')
+    cfg = kb.load_config(f)
+    assert cfg.allowed_domains == ["a.b"]
+    argv = kb.claude_argv(cfg, "P", "", "plan")
+    assert json.loads(argv[argv.index("--settings") + 1])["sandbox"]["network"] == {"allowedDomains": ["a.b"]}
 
 
 def test_claude_argv_override_and_no_handbook(tmp_path):
@@ -326,7 +351,7 @@ def test_claude_argv_is_fixed(tmp_path):
     w.issues["kiln"] = [issue()]
     w.poll()
     argv, cwd, log = w.f.spawned[0]
-    assert argv == kb.claude_argv(w.cfg, "/kiln:run --plan-only issue-5", HANDBOOK, "plan")
+    assert argv == kb.claude_argv(w.cfg, "/kiln:run --plan-only issue-5", HANDBOOK, "plan", w.cfg.state_dir / "cache" / "o-r")
     assert cwd == w.wt()
     assert log == w.cfg.state_dir / "logs" / "o-r-5-plan.log"
     lists = [c for c in w.f.calls if c[:3] == ["gh", "issue", "list"]]
@@ -494,7 +519,7 @@ def test_approved_builds_then_opens_pr(tmp_path):
     w.issues["kiln:approved"] = [approved()]
     w.poll()
     argv, cwd, log = w.f.spawned[0]
-    assert argv == kb.claude_argv(w.cfg, "/kiln:run --from-plan issue-5", HANDBOOK, "build")
+    assert argv == kb.claude_argv(w.cfg, "/kiln:run --from-plan issue-5", HANDBOOK, "build", w.cfg.state_dir / "cache" / "o-r")
     assert cwd == w.wt() and log.name == "o-r-5-build.log"
     assert added(w.edits()[0]) == "kiln:building" and w.edits()[0][-1] == "kiln:waiting,kiln:approved"
     (d / "result").write_text("done\n")
