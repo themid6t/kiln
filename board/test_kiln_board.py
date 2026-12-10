@@ -1022,3 +1022,47 @@ def test_unknown_lookup_error_retries_instead_of_removing(tmp_path):
     w.issues["kiln"] = [issue()]
     w.poll()
     assert w.f.spawned == [] and w.edits() == []
+
+
+def test_title_edit_after_label_refuses_claim_and_approve(tmp_path):
+    for label, n in (("kiln", 5), ("kiln:approved", 6)):
+        w = World(tmp_path / label)
+        planned(w, n)
+        w.issues[label] = [issue(n, labels=("kiln:waiting", label))]
+        w.events[n] = [labeled(label, "alice", "2026-01-01T00:00:00Z"),
+                       {"event": "renamed", "created_at": "2026-01-01T00:00:05Z",
+                        "rename": {"from": "a", "to": "b"}}]
+        w.poll()
+        assert w.f.spawned == []
+        assert w.edits() == [["gh", "issue", "edit", str(n), "--repo", "o/r", "--remove-label", label]]
+        assert "edited" in w.status_text(n)
+
+
+def test_title_edit_before_label_is_fine(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.events[5] = [{"event": "renamed", "created_at": "2025-12-31T00:00:00Z"},
+                   labeled("kiln", "alice", "2026-01-01T00:00:00Z")]
+    w.poll()
+    assert len(w.f.spawned) == 1
+
+
+def test_no_label_event_keeps_label_and_retries(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.events[5] = [labeled("bug", "alice")]
+    w.poll()
+    assert w.f.spawned == [] and w.edits() == []
+    w.events[5] = [labeled("kiln", "alice")]
+    w.poll()
+    assert len(w.f.spawned) == 1
+
+
+def test_allowed_users_compare_case_insensitively(tmp_path):
+    w = World(tmp_path)
+    w.cfg.allowed_users = ["Carol"]
+    w.perm["CAROL"] = "read"
+    w.issues["kiln"] = [issue()]
+    w.events[5] = [labeled("kiln", "CAROL")]
+    w.poll()
+    assert len(w.f.spawned) == 1 and perm_calls(w) == []

@@ -298,7 +298,7 @@ EDITED_QUERY = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$
 
 
 def may_write(runner, cfg, st, repo, login):
-    if login in cfg.allowed_users:
+    if login.lower() in (u.lower() for u in cfg.allowed_users):
         return True
     if (repo, login) not in st.perms:
         try:
@@ -318,16 +318,19 @@ def authorised(runner, cfg, st, repo, issue, label, check_edit=False):
     n = issue["number"]
     pages = json.loads(runner.run(["gh", "api", "--paginate", "--slurp",
                                    f"repos/{repo}/issues/{n}/events"]))
-    events = [e for p in pages for e in (p if isinstance(p, list) else [p])
-              if e.get("event") == "labeled" and e.get("label", {}).get("name") == label]
+    every = [e for p in pages for e in (p if isinstance(p, list) else [p])]
+    events = [e for e in every if e.get("event") == "labeled" and e.get("label", {}).get("name") == label]
     why = None
     if not events:
-        why = "label added by someone without write access; ignored"
+        log(f"{repo}#{n}: no '{label}' label event found; will retry next poll")
+        return False
     else:
         last = max(events, key=lambda e: e["created_at"])
         login = (last.get("actor") or {}).get("login", "")
         if not login or not may_write(runner, cfg, st, repo, login):
             why = "label added by someone without write access; ignored"
+        elif any(e.get("event") == "renamed" and e["created_at"] > last["created_at"] for e in every):
+            why = "issue title was edited after the label was added; ignored. Re-add the label to retry"
         elif check_edit:
             owner, name = repo.split("/", 1)
             edited = runner.run(["gh", "api", "graphql", "-f", f"query={EDITED_QUERY}",
@@ -520,10 +523,7 @@ def finish_build(runner, cfg, run, d):
     data.setdefault(f"{repo}#{n}", {})["pr"] = url
     save_state(cfg.state_dir, data)
     set_state(runner, repo, run.issue, "kiln:pr", live=True)
-    try:
-        status(runner, cfg.state_dir, repo, n, f"PR opened: {url}")
-    except RunError as e:
-        log(f"{repo}#{n}: PR opened but status update failed: {e}")
+    status(runner, cfg.state_dir, repo, n, f"PR opened: {url}")
 
 
 def read(path):
