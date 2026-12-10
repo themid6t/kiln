@@ -4,7 +4,7 @@ A central AI software factory for Claude Code. One plugin, any project: kiln hol
 
 ## Install
 
-You need [Claude Code](https://claude.com/claude-code) and git. `gh` is only needed if you want kiln to open PRs.
+You need [Claude Code](https://claude.com/claude-code) and git. `gh` is needed if you want kiln to open PRs, and for the board below.
 
 In any project, inside Claude Code:
 
@@ -91,6 +91,54 @@ The main session is the foreman (`skills/run`). Agents never call each other; th
 - Review once on the whole diff, in parallel with the verifier. One builder fixes all findings per round; at most 2 rounds.
 - Plans stay under 150 lines, and each builder reads only its own task.
 - Skills are a few dozen lines each and only preloaded into the agents that use them.
+
+## Board
+
+The board lets you send kiln requests from a web page (or from GitHub issues) and have it work through them in the background. A small script, `board/kiln_board.py`, watches your repos and runs kiln for you. It needs `gh` (logged in) and `uv`.
+
+Open **http://127.0.0.1:7878/** while it runs (this address only works on your own computer). The page shows your requests in columns: Requests, Planning, Waiting for you, Building, Ready to review, Done and Needs you. From the page you can:
+
+- add a request or a bug,
+- read the plan and press **Approve** to start building, or **Retry** if something went wrong,
+- view the changes in a finished pull request.
+
+Config, in `~/.config/kiln/board.toml`:
+
+```toml
+plugin_dir = "~/code/kiln"        # where kiln lives on disk
+poll_seconds = 60                 # how often to check GitHub
+max_runs = 2                      # how many requests run at once
+state_dir = "~/.local/state/kiln-board"
+port = 7878
+# claude_args = ["--permission-mode", "bypassPermissions"]   # optional, see below
+
+[repos]
+"owner/name" = "~/code/name"      # GitHub repo = your local clone
+```
+
+```
+uv run board/kiln_board.py setup    # once: creates the labels on each repo
+uv run board/kiln_board.py watch    # keeps running; Ctrl-C to stop
+uv run board/kiln_board.py once     # one pass, handy for testing
+```
+
+Underneath, everything is a label on a GitHub issue, so you can also work straight from GitHub:
+
+| Label | Meaning | Who sets it |
+|---|---|---|
+| `kiln` | Please do this | you |
+| `kiln:planning` | A plan is being written | board |
+| `kiln:waiting` | Plan posted as a comment, waiting for you | board |
+| `kiln:approved` | Plan approved, go build | you |
+| `kiln:building` | Being built | board |
+| `kiln:pr` | A pull request is open | board |
+| `kiln:needs-you` | Something went wrong; the status comment says what | board |
+
+Add `kiln:approved` after reading the plan to start the build; add `kiln` again to retry. Approval only counts once the plan is posted. Board runs always stop for your approval and always open a pull request. Kiln never merges and never force-pushes.
+
+By default, runs may edit files and run git plus the commands from your handbook. If that is too tight, `claude_args` replaces those defaults; `bypassPermissions` is your own choice to make.
+
+Stopping with Ctrl-C is safe: requests that were in progress move to `kiln:needs-you` the next time you start it, and you re-add `kiln` or `kiln:approved`. Issue text is treated as plain data, never as instructions, and comments are never read as commands.
 
 ## Releasing a change to kiln
 
