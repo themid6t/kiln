@@ -555,13 +555,14 @@ def added(call):
 
 def test_approved_builds_then_opens_pr(tmp_path):
     w = World(tmp_path)
-    d = planned(w)
+    d = planned(w, record=None)
     w.issues["kiln:approved"] = [approved()]
     w.poll()
     argv, cwd, log = w.f.spawned[0]
     assert argv == kb.claude_argv(w.cfg, "/kiln:run --from-plan issue-5", HANDBOOK, "build", w.wt(), w.f.envs[0]["TMPDIR"])
     assert cwd == w.wt() and log.name == "o-r-5-build.log"
     assert added(w.edits()[0]) == "kiln:building" and w.edits()[0][-1] == "kiln:waiting,kiln:approved"
+    (d / "record.md").write_text("# record")  # written by the build
     (d / "result").write_text("done\n")
     w.f.procs[0].code = 0
     w.reap()
@@ -1134,3 +1135,50 @@ def test_allowed_users_compare_case_insensitively(tmp_path):
     w.events[5] = [labeled("kiln", "CAROL")]
     w.poll()
     assert len(w.f.spawned) == 1 and perm_calls(w) == []
+
+
+def test_build_start_deletes_everything_in_the_issue_dir_but_request_and_plan(tmp_path):
+    w = World(tmp_path)
+    d = planned(w, record=None)
+    (d / "record.md").write_text("fake record")
+    (d / "stage").write_text("x")
+    (d / "sub").mkdir()
+    (d / "sub" / "hook").write_text("x")
+    (d / "link").symlink_to("/etc")
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    assert sorted(p.name for p in d.iterdir()) == ["plan.md", "request.md"]
+    assert w.f.spawned
+
+
+def drops(w, n=5):
+    return [c for c in w.f.calls if c == ["git", "-C", str(w.cfg.repos["o/r"]), "update-ref", "-d",
+                                          f"refs/kiln/issue-{n}"]]
+
+
+def test_refs_kiln_is_dropped_when_an_issue_reaches_pr_or_needs_you(tmp_path):
+    w = World(tmp_path)
+    d = planned(w)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    (d / "result").write_text("done\n")
+    w.f.procs[0].code = 0
+    w.reap()
+    assert added(w.edits()[-1]) == "kiln:pr" and len(drops(w)) == 1
+    w2 = World(tmp_path / "b", fail={("git", "init"): "boom"})
+    w2.issues["kiln"] = [issue()]
+    w2.poll()
+    assert added(w2.edits()[-1]) == "kiln:needs-you" and len(drops(w2)) == 1
+
+
+def test_startup_sweep_removes_only_old_kb_dirs(tmp_path):
+    import os
+    import time
+    old, new, other = tmp_path / "kb-old", tmp_path / "kb-new", tmp_path / "keep-old"
+    for p in (old, new, other):
+        (p / "x").mkdir(parents=True)
+    t = time.time() - 2 * 86400
+    for p in (old, other):
+        os.utime(p, (t, t))
+    kb.sweep_tmp(tmp_path)
+    assert not old.exists() and new.exists() and other.exists()

@@ -293,6 +293,25 @@ def write_request(path, title, body):
     path.write_text(f"{REQUEST_HEADER}\n\nTitle:\n{ft}\n{title}\n{ft}\n\nBody:\n{fb}\n{body}\n{fb}\n")
 
 
+def drop_ref(runner, cfg, repo, n):
+    """Best effort: remove the branch copy the board keeps in the user's clone."""
+    try:
+        runner.run(["git", "-C", str(cfg.repos[repo]), "update-ref", "-d", f"refs/kiln/issue-{n}"])
+    except Exception as e:  # noqa: BLE001
+        log(f"cannot drop refs/kiln/issue-{n}: {e}")
+
+
+def sweep_tmp(root="/tmp"):
+    """Remove run tmp dirs of ours that a crashed watcher left behind (older than a day)."""
+    me, cutoff = os.getuid(), time.time() - 86400
+    for p in Path(root).glob("kb-*"):
+        try:
+            if p.stat().st_uid == me and p.stat().st_mtime < cutoff and p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def fail(runner, cfg, st, repo, issue, reason):
     """Send an issue to needs-you with the reason; never raises."""
     log(f"{repo}#{issue['number']}: {reason}")
@@ -316,6 +335,7 @@ def fail(runner, cfg, st, repo, issue, reason):
             step()
         except Exception as e:  # noqa: BLE001
             log(f"cannot report failure: {e}")
+    drop_ref(runner, cfg, repo, issue["number"])
 
 
 WRITERS = ("admin", "maintain", "write")
@@ -523,8 +543,9 @@ def start_build(runner, cfg, st, repo, issue):
                 if e and not e[3:].startswith(".kiln/")]
         if left:
             raise RuntimeError(f"planning left files outside .kiln/ ({', '.join(left[:3])}); re-add kiln")
-        for stale in ("stage", "result"):
-            (d / stale).unlink(missing_ok=True)
+        for e in d.iterdir():  # only the request and the approved plan may reach the build
+            if e.name not in ("request.md", "plan.md"):
+                shutil.rmtree(e) if e.is_dir() and not e.is_symlink() else e.unlink()
         clone = cfg.repos[repo]
         default = default_branch(runner, repo)
         env = spawn_env("build")
@@ -568,6 +589,7 @@ def finish_build(runner, cfg, run, d):
     save_state(cfg.state_dir, data)
     set_state(runner, repo, run.issue, "kiln:pr", live=True)
     status(runner, cfg.state_dir, repo, n, f"PR opened: {url}")
+    drop_ref(runner, cfg, repo, n)
 
 
 def read(path):
@@ -794,6 +816,7 @@ def main(argv=None):
         setup(runner, cfg)
     else:
         held = lock(cfg.state_dir)  # noqa: F841 (released on exit)
+        sweep_tmp()
         (watch if args.cmd == "watch" else once)(runner, cfg, State())
 
 
