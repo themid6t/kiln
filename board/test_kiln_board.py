@@ -178,6 +178,11 @@ def issue(n=5, labels=("kiln",), title="Add thing", body="please add the thing")
             "updatedAt": "2026-01-01T00:00:00Z", "labels": [{"name": x} for x in labels]}
 
 
+def labeled(label, login, at="2026-01-01T00:00:00Z"):
+    return {"event": "labeled", "label": {"name": label}, "actor": {"login": login},
+            "created_at": at}
+
+
 class World:
     def __init__(self, tmp_path, max_runs=2, fail=None):
         self.tmp = tmp_path
@@ -189,6 +194,9 @@ class World:
                              tmp_path / "state", 7878, None)
         self.st = kb.State()
         self.seen = {}  # issue number -> live label names, as GitHub would hold them
+        self.events = {}  # issue number -> label events; default: alice labelled everything
+        self.perm = {}  # login -> permission string, or "404" for a non-collaborator
+        self.edited = {}  # issue number -> lastEditedAt
 
     def handler(self, a):
         for prefix, err in self.fail.items():
@@ -211,6 +219,17 @@ class World:
             return "main\n"
         if "show" in a:
             return HANDBOOK
+        if a[:3] == ["gh", "api", "graphql"]:
+            return self.edited.get(int(next(x[2:] for x in a if x.startswith("n="))), "") + "\n"
+        if a[:2] == ["gh", "api"] and "--paginate" in a and a[-1].endswith("/events"):
+            n = int(a[-1].split("/")[-2])
+            return json.dumps([self.events.get(n) or [
+                labeled(x, "alice") for x in self.seen.get(n, [])]])
+        if a[:2] == ["gh", "api"] and "/collaborators/" in a[2]:
+            p = self.perm.get(a[2].split("/")[-2], "write")
+            if p == "404":
+                raise kb.RunError(a, "gh: Not Found (HTTP 404)")
+            return p + "\n"
         if a[:2] == ["gh", "api"] and "POST" in a:
             return "99\n"
         return ""
@@ -804,3 +823,114 @@ def test_second_watcher_is_refused(tmp_path):
         kb.lock(tmp_path / "s")
     first.close()
     kb.lock(tmp_path / "s").close()
+
+
+def perm_calls(w):
+    return [c for c in w.f.calls if c[:2] == ["gh", "api"] and "/collaborators/" in c[2]]
+
+
+@pytest.mark.parametrize("perm", ["read", "triage", "none", "404"])
+def test_label_by_user_without_write_is_ignored(tmp_path, perm):
+    w = World(tmp_path)
+    w.perm["mallory"] = perm
+    w.issues["kiln"] = [issue()]
+    w.events[5] = [labeled("kiln", "mallory")]
+    w.poll()
+    assert w.f.spawned == [] and not any("--add-label" in c for c in w.edits())
+    assert w.edits() == [["gh", "issue", "edit", "5", "--repo", "o/r", "--remove-label", "kiln"]]
+    assert "without write access; ignored" in w.status_text()
+
+
+def test_bot_actor_is_ignored_and_write_actors_pass(tmp_path):
+    w = World(tmp_path)
+    w.perm["dependabot[bot]"] = "404"
+    w.events[5] = [labeled("kiln", "dependabot[bot]")]
+    w.events[6] = [labeled("kiln", "bob")]
+    w.perm["bob"] = "maintain"
+    w.issues["kiln"] = [issue(5), issue(6)]
+    w.poll()
+    assert len(w.f.spawned) == 1
+    assert "--plan-only issue-6" in w.f.spawned[0][0][2]
+
+
+def test_allowed_users_bypass_permission_lookup(tmp_path):
+    w = World(tmp_path)
+    w.cfg.allowed_users = ["carol"]
+    w.perm["carol"] = "read"
+    w.issues["kiln"] = [issue()]
+    w.events[5] = [labeled("kiln", "carol")]
+    w.poll()
+    assert len(w.f.spawned) == 1 and perm_calls(w) == []
+
+
+def test_most_recent_label_event_decides(tmp_path):
+    w = World(tmp_path)
+    w.perm["mallory"] = "read"
+    w.issues["kiln"] = [issue()]
+    w.events[5] = [labeled("kiln", "alice", "2026-01-01T00:00:00Z"),
+                   labeled("kiln", "mallory", "2026-01-02T00:00:00Z"),
+                   labeled("bug", "alice", "2026-01-03T00:00:00Z")]
+    w.poll()
+    assert w.f.spawned == []
+
+
+def test_edit_after_label_refuses_claim(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.events[5] = [labeled("kiln", "alice", "2026-01-01T00:00:00Z")]
+    w.edited[5] = "2026-01-01T00:00:05Z"
+    w.poll()
+    assert w.f.spawned == []
+    assert w.edits() == [["gh", "issue", "edit", "5", "--repo", "o/r", "--remove-label", "kiln"]]
+    assert "edited" in w.status_text()
+    q = next(c for c in w.f.calls if c[:3] == ["gh", "api", "graphql"])
+    assert any("lastEditedAt" in x for x in q) and "o=o" in q and "r=r" in q and "n=5" in q
+
+
+def test_edit_before_label_or_never_edited_is_fine(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue(5), issue(6)]
+    w.edited[5] = "2025-12-31T00:00:00Z"
+    w.poll()
+    assert len(w.f.spawned) == 2
+
+
+def test_approve_by_triage_user_is_removed_and_not_built(tmp_path):
+    w = World(tmp_path)
+    planned(w)
+    w.perm["mallory"] = "triage"
+    w.events[5] = [labeled("kiln:approved", "mallory")]
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    assert w.f.spawned == []
+    assert w.edits() == [["gh", "issue", "edit", "5", "--repo", "o/r", "--remove-label", "kiln:approved"]]
+    assert "without write access; ignored" in w.status_text()
+
+
+def test_approve_ignores_later_body_edit(tmp_path):
+    w = World(tmp_path)
+    planned(w)
+    w.edited[5] = "2030-01-01T00:00:00Z"
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    assert len(w.f.spawned) == 1
+    assert not any(c[:3] == ["gh", "api", "graphql"] for c in w.f.calls)
+
+
+def test_permission_lookup_cached_per_login_per_poll(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue(5), issue(6)]
+    w.poll()
+    assert len(perm_calls(w)) == 1
+    w.issues = {}
+    w.cfg.max_runs = 5
+    w.issues["kiln"] = [issue(7)]
+    w.poll()
+    assert len(perm_calls(w)) == 2
+
+
+def test_unknown_lookup_error_retries_instead_of_removing(tmp_path):
+    w = World(tmp_path, fail={("gh", "api", "--paginate"): "502"})
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    assert w.f.spawned == [] and w.edits() == []

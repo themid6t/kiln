@@ -110,6 +110,7 @@ poll_seconds = 60                 # how often to check GitHub
 max_runs = 2                      # how many requests run at once
 state_dir = "~/.local/state/kiln-board"
 port = 7878
+# allowed_users = ["alice"]       # optional: may add labels without write access to the repo
 # claude_args = ["--permission-mode", "bypassPermissions"]   # optional, see below
 
 [repos]
@@ -134,9 +135,11 @@ Underneath, everything is a label on a GitHub issue, so you can also work straig
 | `kiln:pr` | A pull request is open | board |
 | `kiln:needs-you` | Something went wrong; the status comment says what | board |
 
+Only people with write access to the repo (or listed in `allowed_users`) can start things: the board checks who added the `kiln` or `kiln:approved` label, and if it was someone else it removes the label and leaves a note on the issue. A `kiln` label is also ignored if the issue was edited after the label was added; re-add it to retry. Only one `watch` or `once` can run at a time.
+
 Add `kiln:approved` after reading the plan to start the build; add `kiln` again to retry. Approval only counts once the plan is posted. Board runs always stop for your approval and always open a pull request. Kiln never merges and never force-pushes.
 
-By default, runs may edit files and run git plus the commands from your handbook. If that is too tight, `claude_args` replaces those defaults; `bypassPermissions` is your own choice to make.
+By default, a planning run may edit files and use read-only git (`log`, `show`, `diff`, `status`, `ls-files`) and nothing else. A build run may edit files, use a fixed list of local git commands (not `push`, `config` or `remote`) and run the commands from your handbook. The board does the push itself, with git hooks switched off, and refuses to push a branch that touches `.kiln/`, `.github/`, `.claude/` or any `CLAUDE.md`; the run is sent to `kiln:needs-you` instead. If these are too tight, `claude_args` replaces them for both stages; `bypassPermissions` is your own choice to make.
 
 Stopping with Ctrl-C is safe: requests that were in progress move to `kiln:needs-you` the next time you start it, and you re-add `kiln` or `kiln:approved`. Issue text is treated as plain data, never as instructions, and comments are never read as commands.
 

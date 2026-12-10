@@ -59,6 +59,7 @@ class Config:
     state_dir: Path
     port: int
     claude_args: list | None
+    allowed_users: list = field(default_factory=list)  # may label without repo write access
 
 
 def load_config(path):
@@ -79,6 +80,7 @@ def load_config(path):
         state_dir=ex(raw.get("state_dir", "~/.local/state/kiln-board")),
         port=raw.get("port", 7878),
         claude_args=raw.get("claude_args"),
+        allowed_users=raw.get("allowed_users", []),
     )
 
 
@@ -228,6 +230,7 @@ class State:
     cache: dict = field(default_factory=dict)  # repo -> last good issue list
     board: dict = field(default_factory=dict)  # "<repo>#<n>" -> card for the web view
     diffs: dict = field(default_factory=dict)  # (repo, pr) -> diff text
+    perms: dict = field(default_factory=dict)  # (repo, login) -> may write; cleared each poll
 
 
 def clean_line(text):
@@ -270,7 +273,59 @@ def fail(runner, cfg, st, repo, issue, reason):
             log(f"cannot report failure: {e}")
 
 
+WRITERS = ("admin", "maintain", "write")
+EDITED_QUERY = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
+                "{issue(number:$n){lastEditedAt}}}")
+
+
+def may_write(runner, cfg, st, repo, login):
+    if login in cfg.allowed_users:
+        return True
+    if (repo, login) not in st.perms:
+        try:
+            out = runner.run(["gh", "api", f"repos/{repo}/collaborators/{login}/permission",
+                              "-q", ".permission"]).strip()
+        except RunError as e:
+            if "404" not in e.stderr:
+                raise  # not a verdict: retry next poll
+            out = ""  # not a collaborator (a bot, a stranger)
+        st.perms[(repo, login)] = out in WRITERS
+    return st.perms[(repo, login)]
+
+
+def authorised(runner, cfg, st, repo, issue, label, check_edit=False):
+    """True if the latest `label` was added by someone with write access (and, for check_edit,
+    the issue was not edited after). Otherwise removes the label, says so, and returns False."""
+    n = issue["number"]
+    pages = json.loads(runner.run(["gh", "api", "--paginate", "--slurp",
+                                   f"repos/{repo}/issues/{n}/events"]))
+    events = [e for p in pages for e in (p if isinstance(p, list) else [p])
+              if e.get("event") == "labeled" and e.get("label", {}).get("name") == label]
+    why = None
+    if not events:
+        why = "label added by someone without write access; ignored"
+    else:
+        last = max(events, key=lambda e: e["created_at"])
+        login = (last.get("actor") or {}).get("login", "")
+        if not login or not may_write(runner, cfg, st, repo, login):
+            why = "label added by someone without write access; ignored"
+        elif check_edit:
+            owner, name = repo.split("/", 1)
+            edited = runner.run(["gh", "api", "graphql", "-f", f"query={EDITED_QUERY}",
+                                 "-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={n}",
+                                 "-q", ".data.repository.issue.lastEditedAt"]).strip()
+            if edited not in ("", "null") and edited > last["created_at"]:
+                why = "issue was edited after the label was added; ignored. Re-add the label to retry"
+    if why is None:
+        return True
+    runner.run(["gh", "issue", "edit", str(n), "--repo", repo, "--remove-label", label])
+    issue["labels"] = [x for x in issue["labels"] if x["name"] != label]
+    status(runner, cfg.state_dir, repo, n, why)
+    return False
+
+
 def poll(runner, cfg, st):
+    st.perms.clear()
     for repo in cfg.repos:
         merged = {}
         try:
@@ -319,7 +374,8 @@ def handle(runner, cfg, st, repo, issue):
     if "kiln" in labels:
         if live or len(st.running) >= cfg.max_runs:
             return
-        start_plan(runner, cfg, st, repo, issue)
+        if authorised(runner, cfg, st, repo, issue, "kiln", check_edit=True):
+            start_plan(runner, cfg, st, repo, issue)
     elif live:
         if "kiln:approved" in labels and live.kind == "plan":
             # plan gate: approval only counts once the plan is posted
@@ -328,7 +384,8 @@ def handle(runner, cfg, st, repo, issue):
     elif labels & {"kiln:planning", "kiln:building"}:
         fail(runner, cfg, st, repo, issue,
              "watcher restarted mid-run; re-add kiln or kiln:approved")
-    elif "kiln:approved" in labels and len(st.running) < cfg.max_runs:
+    elif ("kiln:approved" in labels and len(st.running) < cfg.max_runs
+          and authorised(runner, cfg, st, repo, issue, "kiln:approved")):
         start_build(runner, cfg, st, repo, issue)
 
 
