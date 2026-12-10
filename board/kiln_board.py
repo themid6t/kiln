@@ -180,14 +180,14 @@ GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge"
 # there and Linux caps socket paths at 108 bytes); never fall back
 # The build stage auto-allows sandboxed Bash (the sandbox is its boundary); deny rules still apply.
 # $HOME is unreadable to Bash except the work dir, the private tmp and the tool dirs uv needs.
-HOME_READ = (".local/bin", ".local/share/uv")  # uv and its pythons
+HOME_READ = (".local/bin", ".local/share/uv/python")  # uv and its pythons, not its cache or tools
 
 
 def sandbox_settings(cfg, auto_allow=False, wd=None, tmp=None):
     allow = [str(p) for p in (wd, tmp) if p] + [str(Path.home() / p) for p in HOME_READ]
     sb = {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
           "network": {"allowedDomains": cfg.allowed_domains},
-          "filesystem": {"denyRead": ["~/"], "allowRead": allow}}
+          "filesystem": {"denyRead": ["~/", "/tmp"], "allowRead": allow}}
     if auto_allow:
         sb["autoAllowBashIfSandboxed"] = True
         if tmp:  # the build's package caches sit in tmp itself, not in the sandbox's own subdir
@@ -195,11 +195,18 @@ def sandbox_settings(cfg, auto_allow=False, wd=None, tmp=None):
     return json.dumps({"sandbox": sb})
 
 
+TMP_ROOT = "/tmp"  # where run tmp dirs go; tests point it elsewhere
+# Runs get only these (plus the ones set below): claude authenticates from ~/.claude, so no
+# ANTHROPIC_*/CLAUDE_* token goes into an env the sandboxed Bash could read
+ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL")
+
+
 def spawn_env(kind):
     """A short private TMPDIR per run; the build's package caches live in it and die with it."""
-    t = tempfile.mkdtemp(prefix="kb-", dir="/tmp")
+    t = tempfile.mkdtemp(prefix="kb-", dir=TMP_ROOT)
     # runs never read ~/.gitconfig (it can hold credentials); the author identity is in the work clone
-    env = {**os.environ, "TMPDIR": t, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+    env.update(TMPDIR=t, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     if kind == "build":
         env.update(UV_CACHE_DIR=f"{t}/uv", XDG_CACHE_HOME=f"{t}/cache", npm_config_cache=f"{t}/npm")
     return env
@@ -302,10 +309,10 @@ def drop_ref(runner, cfg, repo, n):
         log(f"cannot drop refs/kiln/issue-{n}: {e}")
 
 
-def sweep_tmp(root="/tmp"):
+def sweep_tmp(root=None):
     """Remove run tmp dirs of ours that a crashed watcher left behind (older than a day)."""
     me, cutoff = os.getuid(), time.time() - 86400
-    for p in Path(root).glob("kb-*"):
+    for p in Path(root or TMP_ROOT).glob("kb-*"):
         try:
             if p.stat().st_uid == me and p.stat().st_mtime < cutoff and p.is_dir() and not p.is_symlink():
                 shutil.rmtree(p, ignore_errors=True)

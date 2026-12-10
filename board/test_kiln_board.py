@@ -11,6 +11,16 @@ import kiln_board as kb
 ROOT = Path(__file__).parent.parent
 
 
+@pytest.fixture(autouse=True)
+def private_tmp_root(monkeypatch):
+    """Run tmp dirs go under a root of the test's own (short: socket paths cap at 108 bytes)
+    that is removed afterwards, so no kb-* dirs pile up in /tmp."""
+    root = kb.tempfile.mkdtemp(prefix="t-", dir="/tmp")
+    monkeypatch.setattr(kb, "TMP_ROOT", root)
+    yield
+    kb.shutil.rmtree(root, ignore_errors=True)
+
+
 class Fake:
     """Records argv; `handler(args) -> str` supplies canned output."""
 
@@ -135,10 +145,10 @@ def test_status_post_then_patch(tmp_path):
 
 
 GIT_READ = ["Bash(git status:*)", "Bash(git ls-files:*)"]
-HOME_ALLOW = [str(Path.home() / x) for x in (".local/bin", ".local/share/uv")]
+HOME_ALLOW = [str(Path.home() / x) for x in (".local/bin", ".local/share/uv/python")]
 SANDBOX = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
                       "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org"]},
-                      "filesystem": {"denyRead": ["~/"], "allowRead": HOME_ALLOW}}}
+                      "filesystem": {"denyRead": ["~/", "/tmp"], "allowRead": HOME_ALLOW}}}
 SAFE_BUILD = ["--setting-sources", "project", "--settings", json.dumps(
     {"sandbox": {**SANDBOX["sandbox"], "autoAllowBashIfSandboxed": True}})]
 SAFE = ["--setting-sources", "project", "--settings", json.dumps(SANDBOX)]
@@ -205,7 +215,7 @@ def test_sandbox_hides_home_except_workdir_private_tmp_and_tools(tmp_path):
     for kind in ("plan", "build"):
         argv = kb.claude_argv(cfg, "P", "", kind, "/w/o-r-5", "/tmp/kb-x")
         fs = json.loads(argv[argv.index("--settings") + 1])["sandbox"]["filesystem"]
-        want = {"denyRead": ["~/"], "allowRead": ["/w/o-r-5", "/tmp/kb-x", *HOME_ALLOW]}
+        want = {"denyRead": ["~/", "/tmp"], "allowRead": ["/w/o-r-5", "/tmp/kb-x", *HOME_ALLOW]}
         # the build's package caches sit directly in the private tmp, outside the sandbox's own subdir
         assert fs == ({**want, "allowWrite": ["/tmp/kb-x"]} if kind == "build" else want)
 
@@ -1218,3 +1228,21 @@ def test_unset_identity_key_is_skipped(tmp_path):
     w.poll()
     assert ["git", "-C", str(w.wt()), "config", "user.name", "Ann"] in w.f.calls
     assert not any(c[-3:-1] == ["config", "user.email"] for c in w.f.calls)
+
+
+def test_spawn_env_is_an_allowlist(tmp_path, monkeypatch):
+    for k in ("KB_PROBE_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"):
+        monkeypatch.setenv(k, "secret")
+    monkeypatch.setenv("LANG", "C.UTF-8")
+    for kind in ("plan", "build"):
+        env = kb.spawn_env(kind)
+        assert env["TMPDIR"].startswith(kb.TMP_ROOT + "/kb-")
+        assert set(env) <= {"PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL",
+                            "TMPDIR", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "UV_CACHE_DIR",
+                            "XDG_CACHE_HOME", "npm_config_cache"}
+        assert env["LANG"] == "C.UTF-8" and "PATH" in env and "HOME" in env
+
+
+def test_run_tmp_dirs_go_under_the_injected_root():
+    kb.spawn_env("build")
+    assert len(list(Path(kb.TMP_ROOT).glob("kb-*"))) == 1
