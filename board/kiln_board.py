@@ -5,6 +5,7 @@
 # ///
 """kiln board: drive kiln from GitHub issue labels via `gh` and `claude -p`."""
 import argparse
+import fcntl
 import json
 import re
 import secrets
@@ -81,9 +82,22 @@ def load_config(path):
     )
 
 
-def set_state(runner, repo, issue, new):
-    """One gh call: add `new`, remove the other kiln* labels the issue has."""
+def set_state(runner, repo, issue, new, live=False):
+    """One gh call: add `new`, remove the other kiln* labels the issue has.
+
+    live=True first re-reads the labels from GitHub (they may have changed since the poll)."""
+    extra = []
+    if live:
+        try:
+            issue["labels"] = json.loads(runner.run(
+                ["gh", "issue", "view", str(issue["number"]), "--repo", repo,
+                 "--json", "labels"]))["labels"]
+        except (RunError, ValueError, KeyError) as e:
+            log(f"{repo}#{issue['number']}: cannot re-read labels, using the polled ones: {e}")
+            extra = ["kiln:approved"]
     have = [x["name"] for x in issue["labels"]]
+    if new in ("kiln:waiting", "kiln:pr", "kiln:needs-you"):
+        have += [n for n in extra if n not in have]
     drop = [n for n in have if n in LABELS and n != new]
     args = ["gh", "issue", "edit", str(issue["number"]), "--repo", repo, "--add-label", new]
     if drop:
@@ -123,7 +137,14 @@ def save_state(state_dir, data):
 
 
 def status(runner, state_dir, repo, n, text):
-    """Create or edit the one status comment for an issue (by stored id)."""
+    """Create or edit the one status comment for an issue. Best effort: a gh failure is logged."""
+    try:
+        _status(runner, state_dir, repo, n, text)
+    except RunError as e:
+        log(f"{repo}#{n}: status comment not updated: {e}")
+
+
+def _status(runner, state_dir, repo, n, text):
     state_dir = Path(state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     key = f"{repo}#{n}"
@@ -229,10 +250,19 @@ def write_request(path, title, body):
 def fail(runner, cfg, st, repo, issue, reason):
     """Send an issue to needs-you with the reason; never raises."""
     log(f"{repo}#{issue['number']}: {reason}")
-    st.running.pop(f"{repo}#{issue['number']}", None)
+    run = st.running.pop(f"{repo}#{issue['number']}", None)
+    if run is not None and run.proc.poll() is None:
+        try:
+            run.proc.terminate()
+            try:
+                run.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                run.proc.kill()
+        except Exception as e:  # noqa: BLE001
+            log(f"cannot stop process: {e}")
     for step in (
         lambda: status(runner, cfg.state_dir, repo, issue["number"], f"needs you: `{' '.join(reason.replace(chr(96), '').split())[:500]}`"),
-        lambda: set_state(runner, repo, issue, "kiln:needs-you"),
+        lambda: set_state(runner, repo, issue, "kiln:needs-you", live=True),
     ):
         try:
             step()
@@ -261,7 +291,10 @@ def poll(runner, cfg, st):
             log(f"{repo}: closed list failed: {e}")
         st.cache[repo] = list(merged.values())
         for i in merged.values():
-            handle(runner, cfg, st, repo, i)
+            try:
+                handle(runner, cfg, st, repo, i)
+            except Exception as e:  # noqa: BLE001 (one bad issue must not end the watcher)
+                log(f"{repo}#{i['number']}: {e}")
         st.board = {k: v for k, v in st.board.items() if v["repo"] != repo}
         for i in merged.values():
             names = {x["name"] for x in i["labels"]}
@@ -274,7 +307,8 @@ def poll(runner, cfg, st):
 
 def card(repo, i, column):
     return {"column": column, "title": i["title"], "repo": repo, "number": i["number"],
-            "url": i["url"], "updatedAt": i["updatedAt"]}
+            "url": i["url"], "updatedAt": i["updatedAt"],
+            "labels": [x["name"] for x in i["labels"]]}
 
 
 def handle(runner, cfg, st, repo, issue):
@@ -385,7 +419,7 @@ def finish_build(runner, cfg, run, d):
     data = load_state(cfg.state_dir)
     data.setdefault(f"{repo}#{n}", {})["pr"] = url
     save_state(cfg.state_dir, data)
-    set_state(runner, repo, run.issue, "kiln:pr")
+    set_state(runner, repo, run.issue, "kiln:pr", live=True)
     try:
         status(runner, cfg.state_dir, repo, n, f"PR opened: {url}")
     except RunError as e:
@@ -431,7 +465,7 @@ def finish_plan(runner, cfg, run, d):
         raise RuntimeError("run said done but wrote no plan.md")
     runner.run(["gh", "api", "-X", "POST", f"repos/{run.repo}/issues/{n}/comments",
                 "-F", f"body=@{d / 'plan.md'}"])
-    set_state(runner, run.repo, run.issue, "kiln:waiting")
+    set_state(runner, run.repo, run.issue, "kiln:waiting", live=True)
     status(runner, cfg.state_dir, run.repo, n, "plan posted: add the `kiln:approved` label to build it")
 
 
@@ -589,6 +623,18 @@ def once(runner, cfg, st, sleep=time.sleep):
         reap(runner, cfg, st)
 
 
+def lock(state_dir):
+    """Hold an exclusive lock for the life of the process; exit if another watcher has it."""
+    Path(state_dir).mkdir(parents=True, exist_ok=True)
+    f = open(Path(state_dir) / "lock", "w")  # noqa: SIM115 (kept open on purpose)
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise SystemExit(f"another kiln board is already running (lock: {Path(state_dir) / 'lock'})")
+    return f
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="kiln_board", description=__doc__)
     ap.add_argument("--config", default="~/.config/kiln/board.toml")
@@ -602,6 +648,7 @@ def main(argv=None):
     if args.cmd == "setup":
         setup(runner, cfg)
     else:
+        held = lock(cfg.state_dir)  # noqa: F841 (released on exit)
         (watch if args.cmd == "watch" else once)(runner, cfg, State())
 
 

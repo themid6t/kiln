@@ -37,6 +37,18 @@ class FakeProc:
     def poll(self):
         return self.code
 
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        if getattr(self, "hangs", False):
+            raise kb.subprocess.TimeoutExpired("x", timeout)
+        self.code = -15
+
+    def kill(self):
+        self.killed = True
+        self.code = -9
+
 
 def write_cfg(tmp_path, body):
     p = tmp_path / "board.toml"
@@ -176,6 +188,7 @@ class World:
         self.cfg = kb.Config(Path("/k"), {"o/r": tmp_path / "clone"}, 60, max_runs,
                              tmp_path / "state", 7878, None)
         self.st = kb.State()
+        self.seen = {}  # issue number -> live label names, as GitHub would hold them
 
     def handler(self, a):
         for prefix, err in self.fail.items():
@@ -183,7 +196,17 @@ class World:
                 raise kb.RunError(a, err)
         if a[:3] == ["gh", "issue", "list"]:
             src = self.closed if a[a.index("--state") + 1] == "closed" else self.issues
-            return json.dumps(src.get(a[a.index("--label") + 1], []))
+            found = src.get(a[a.index("--label") + 1], [])
+            for i in found:
+                self.seen[i["number"]] = [x["name"] for x in i["labels"]]
+            return json.dumps(found)
+        if a[:3] == ["gh", "issue", "view"]:
+            return json.dumps({"labels": [{"name": x} for x in self.seen.get(int(a[3]), [])]})
+        if a[:3] == ["gh", "issue", "edit"] and "--add-label" in a:
+            live = self.seen.setdefault(int(a[3]), [])
+            live[:] = [x for x in live if x not in a[a.index("--remove-label") + 1].split(",")] \
+                if "--remove-label" in a else live
+            live.append(a[a.index("--add-label") + 1])
         if a[:3] == ["gh", "repo", "view"]:
             return "main\n"
         if "show" in a:
@@ -679,7 +702,9 @@ def test_board_columns_and_no_gh_calls(api):
     assert by[99]["column"] == "Done"
     assert by[11]["column"] == "Needs you"  # needs-you beats planning
     assert set(by[11]) == {"column", "title", "repo", "number", "url", "updatedAt",
-                           "stage", "plan", "pr_url"}
+                           "stage", "plan", "pr_url", "labels"}
+    assert by[11]["labels"] == ["kiln:planning", "kiln:needs-you"]
+    assert by[99]["labels"] == ["kiln:pr"]
     assert by[11]["stage"] == "checking x" and by[11]["plan"] == "# the plan"
     assert by[14]["pr_url"] == PR_URL and by[12]["pr_url"] is None and by[12]["stage"] is None
 
@@ -695,3 +720,87 @@ def test_diff_only_for_prs_we_opened_and_cached(api):
     for q in ("repo=o/r&pr=10", "repo=evil/x&pr=9", "repo=o/r&pr=x", "pr=9"):
         assert api.req("GET", "/api/diff?" + q)[0] == 404
     assert len(api.f.calls) == 1
+
+
+def test_reap_removes_every_live_kiln_label_even_ones_added_mid_run(tmp_path):
+    w = World(tmp_path)
+    d = planned(w)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    d.joinpath("result").write_text("done")
+    w.f.procs[0].code = 0
+    w.seen[5].append("kiln:approved")  # someone re-approved while it was building
+    w.reap()
+    last = w.edits()[-1]
+    assert added(last) == "kiln:pr"
+    assert set(last[last.index("--remove-label") + 1].split(",")) == {"kiln:building", "kiln:approved"}
+    assert w.seen[5] == ["kiln:pr"]
+
+
+def test_live_label_read_failure_still_drops_approved(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    d = w.wt() / ".kiln/issue-5"
+    (d / "plan.md").write_text("# plan")
+    (d / "result").write_text("done")
+    w.f.procs[0].code = 0
+    w.fail = {("gh", "issue", "view"): "502"}
+    w.reap()
+    last = w.edits()[-1]
+    assert added(last) == "kiln:waiting" and "kiln:approved" in last[last.index("--remove-label") + 1]
+
+
+def test_gh_failure_inside_handle_does_not_end_cycle(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    both = issue(labels=("kiln:planning", "kiln:approved"))
+    w.issues = {"kiln:approved": [both], "kiln:planning": [both], "kiln:waiting": [issue(7, labels=("kiln:waiting",))]}
+    w.fail = {("gh", "issue", "edit"): "502"}
+    kb.cycle(w.f, w.cfg, w.st)  # must return normally
+    assert "o/r#7" in w.st.board  # later issues still processed
+
+
+def test_status_failure_does_not_orphan_live_run(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    proc = w.f.procs[0]
+    (w.wt() / ".kiln/issue-5/stage").write_text("building")
+    w.fail = {("gh", "api"): "timeout"}
+    w.reap()
+    assert "o/r#5" in w.st.running and not getattr(proc, "terminated", False)
+
+
+def test_status_failure_after_pr_is_logged_not_fatal(tmp_path):
+    w = World(tmp_path)
+    d = planned(w)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    d.joinpath("result").write_text("done")
+    w.f.procs[0].code = 0
+    w.fail = {("gh", "api"): "timeout"}
+    w.reap()
+    assert added(w.edits()[-1]) == "kiln:pr"
+
+
+def test_fail_terminates_live_process_then_kills_if_stuck(tmp_path):
+    for hangs in (False, True):
+        w = World(tmp_path / str(hangs))
+        proc = FakeProc()
+        proc.hangs = hangs
+        w.st.running["o/r#5"] = kb.Run(proc, "build", "o/r", issue(labels=("kiln:building",)),
+                                       w.wt(), "issue-5")
+        kb.fail(w.f, w.cfg, w.st, "o/r", w.st.running["o/r#5"].issue, "boom")
+        assert proc.terminated and getattr(proc, "killed", False) == hangs
+        assert w.st.running == {}
+        assert added(w.edits()[-1]) == "kiln:needs-you"
+
+
+def test_second_watcher_is_refused(tmp_path):
+    first = kb.lock(tmp_path / "s")
+    with pytest.raises(SystemExit, match="already running"):
+        kb.lock(tmp_path / "s")
+    first.close()
+    kb.lock(tmp_path / "s").close()
