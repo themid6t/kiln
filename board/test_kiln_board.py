@@ -177,12 +177,15 @@ def test_stages_run_sandboxed_with_project_settings_only(tmp_path):
         assert json.loads(argv[argv.index("--settings") + 1]) == SANDBOX
 
 
-def test_spawn_sets_tmpdir_inside_work_dir_and_needs_sandbox_tools(tmp_path, monkeypatch):
+def test_spawn_sets_short_private_tmpdir_removed_on_reap_and_needs_sandbox_tools(tmp_path, monkeypatch):
     w = World(tmp_path)
     w.issues["kiln"] = [issue()]
     w.poll()
-    assert w.f.envs[0]["TMPDIR"] == str(w.wt() / ".kiln" / "tmp")
-    assert (w.wt() / ".kiln" / "tmp").is_dir()
+    t = Path(w.f.envs[0]["TMPDIR"])
+    assert len(str(t)) < 40 and t.is_dir() and w.wt() not in t.parents
+    w.f.procs[0].code = 0
+    w.reap()
+    assert not t.exists()
     w2 = World(tmp_path / "b")
     monkeypatch.setattr(kb.shutil, "which", lambda x: None if x == "socat" else "/usr/bin/" + x)
     w2.issues["kiln"] = [issue()]

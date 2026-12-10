@@ -13,6 +13,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -170,15 +171,14 @@ def _status(runner, state_dir, repo, n, text):
 GIT_PLAN = ("status", "ls-files")
 GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge",
              "rev-parse", "ls-files", "restore")
-# Bash may only write inside the work dir (and $TMPDIR, which we point there); never fall back
+# Bash may only write inside the work dir (and $TMPDIR, a short private dir: sandbox sockets live
+# there and Linux caps socket paths at 108 bytes); never fall back
 SANDBOX = json.dumps({"sandbox": {"enabled": True, "allowUnsandboxedCommands": False,
                                   "failIfUnavailable": True}})
 
 
-def spawn_env(wt):
-    tmp = Path(wt) / ".kiln" / "tmp"
-    tmp.mkdir(parents=True, exist_ok=True)
-    return {**os.environ, "TMPDIR": str(tmp)}
+def spawn_env():
+    return {**os.environ, "TMPDIR": tempfile.mkdtemp(prefix="kb-", dir="/tmp")}
 
 
 def need_sandbox(cfg):
@@ -241,6 +241,7 @@ class Run:
     slug: str
     stage: str | None = None
     default: str = ""
+    tmp: str = ""
 
 
 @dataclass
@@ -273,6 +274,8 @@ def fail(runner, cfg, st, repo, issue, reason):
     """Send an issue to needs-you with the reason; never raises."""
     log(f"{repo}#{issue['number']}: {reason}")
     run = st.running.pop(f"{repo}#{issue['number']}", None)
+    if run is not None:
+        shutil.rmtree(run.tmp, ignore_errors=True)
     if run is not None and run.proc.poll() is None:
         try:
             run.proc.terminate()
@@ -455,8 +458,13 @@ def start_plan(runner, cfg, st, repo, issue):
             (d / stale).unlink(missing_ok=True)
         argv = claude_argv(cfg, f"/kiln:run --plan-only {slug}", handbook_text(runner, clone, default), "plan")
         log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-plan.log"
-        proc = runner.spawn(argv, wt, log_path, spawn_env(wt))
-        st.running[f"{repo}#{n}"] = Run(proc, "plan", repo, issue, wt, slug)
+        env = spawn_env()
+        try:
+            proc = runner.spawn(argv, wt, log_path, env)
+        except BaseException:
+            shutil.rmtree(env["TMPDIR"], ignore_errors=True)
+            raise
+        st.running[f"{repo}#{n}"] = Run(proc, "plan", repo, issue, wt, slug, tmp=env["TMPDIR"])
         status(runner, cfg.state_dir, repo, n, "planning")
     except Exception as e:  # noqa: BLE001
         fail(runner, cfg, st, repo, issue, str(e))
@@ -492,8 +500,14 @@ def start_build(runner, cfg, st, repo, issue):
         default = default_branch(runner, repo)
         argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default), "build")
         log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-build.log"
-        proc = runner.spawn(argv, wt, log_path, spawn_env(wt))
-        st.running[f"{repo}#{n}"] = Run(proc, "build", repo, issue, wt, slug, default=default)
+        env = spawn_env()
+        try:
+            proc = runner.spawn(argv, wt, log_path, env)
+        except BaseException:
+            shutil.rmtree(env["TMPDIR"], ignore_errors=True)
+            raise
+        st.running[f"{repo}#{n}"] = Run(proc, "build", repo, issue, wt, slug, default=default,
+                                          tmp=env["TMPDIR"])
         status(runner, cfg.state_dir, repo, n, "building")
     except Exception as e:  # noqa: BLE001
         fail(runner, cfg, st, repo, issue, str(e))
@@ -547,6 +561,7 @@ def reap(runner, cfg, st):
             if code is None:
                 continue
             del st.running[key]
+            shutil.rmtree(run.tmp, ignore_errors=True)
             result = (read(d / "result") or "").strip()
             if result != "done":
                 reason = clean_line(result) or f"claude exited with code {code} and wrote no result (sandbox needs bubblewrap and socat?)"
