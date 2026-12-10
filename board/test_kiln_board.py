@@ -482,8 +482,9 @@ def test_claim_then_reap_leaves_only_waiting(tmp_path):
     run.proc.code = 0
     w.reap()
     w.reap()  # a second reap must not post the plan again
-    posts = [c for c in w.f.calls if c[:4] == ["gh", "api", "-X", "POST"] and "body=@" + str(d / "plan.md") in c]
+    posts = [c for c in w.f.calls if c[:4] == ["gh", "api", "-X", "POST"] and "body=@" + str(w.cfg.state_dir / "plan-o-r-5.md") in c]
     assert len(posts) == 1
+    assert (w.cfg.state_dir / "plan-o-r-5.md").read_text() == "# plan"
     assert [x["name"] for x in run.issue["labels"]] == ["kiln:waiting"]
     assert w.st.running == {}
 
@@ -1246,3 +1247,83 @@ def test_spawn_env_is_an_allowlist(tmp_path, monkeypatch):
 def test_run_tmp_dirs_go_under_the_injected_root():
     kb.spawn_env("build")
     assert len(list(Path(kb.TMP_ROOT).glob("kb-*"))) == 1
+
+
+def _unsafe_world(tmp_path, kind):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    run = w.st.running["o/r#5"]
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP-SECRET")
+    wt, d = w.wt(), w.wt() / ".kiln/issue-5"
+    d.mkdir(parents=True, exist_ok=True)
+    if kind == "file":
+        (d / "result").symlink_to(secret)
+    elif kind == "stage":
+        (d / "stage").symlink_to(secret)
+    elif kind == "dir":
+        evil = tmp_path / "evil"
+        evil.mkdir()
+        (evil / "result").write_text("done")
+        (evil / "plan.md").write_text("TOP-SECRET")
+        kb.shutil.rmtree(d)
+        d.symlink_to(evil)
+    elif kind == "kiln":
+        evil = tmp_path / "evil" / "issue-5"
+        evil.mkdir(parents=True)
+        (evil / "result").write_text("done")
+        (evil / "plan.md").write_text("TOP-SECRET")
+        kb.shutil.rmtree(wt / ".kiln")
+        (wt / ".kiln").symlink_to(evil.parent)
+    elif kind == "fifo":
+        import os
+        os.mkfifo(d / "result")
+    run.proc.code = 0
+    return w
+
+
+@pytest.mark.parametrize("kind", ["file", "stage", "dir", "kiln", "fifo"])
+def test_unsafe_run_files_are_refused_and_never_posted(tmp_path, kind):
+    w = _unsafe_world(tmp_path, kind)
+    w.reap()
+    assert added(w.edits()[-1]) == "kiln:needs-you"
+    assert "unsafe file" in w.status_text()
+    assert not any("TOP-SECRET" in p.read_text() for p in w.cfg.state_dir.glob("*.md"))
+    assert not any(c[:4] == ["gh", "api", "-X", "POST"] and len(c) > 5 and "plan" in c[5] for c in w.f.calls)
+
+
+def test_symlinked_record_is_not_put_in_the_pr(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln:approved"] = [approved()]
+    d = planned(w, record=None)
+    (tmp_path / "secret.txt").write_text("TOP-SECRET")
+    w.poll()
+    (d / "record.md").symlink_to(tmp_path / "secret.txt")  # planted by the build run
+    w.f.procs[0].code = 0
+    (d / "result").write_text("done")
+    w.reap()
+    assert added(w.edits()[-1]) == "kiln:needs-you" and "unsafe file" in w.status_text()
+    assert not any("TOP-SECRET" in p.read_text() for p in w.cfg.state_dir.glob("*.md"))
+
+
+def test_symlinked_plan_refuses_the_build(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln:approved"] = [approved()]
+    d = planned(w)
+    (tmp_path / "secret.txt").write_text("TOP-SECRET")
+    (d / "plan.md").unlink()
+    (d / "plan.md").symlink_to(tmp_path / "secret.txt")
+    w.poll()
+    assert w.f.spawned == [] and added(w.edits()[-1]) == "kiln:needs-you"
+
+
+def test_board_json_never_shows_a_symlink_target(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln:waiting"] = [issue(labels=("kiln:waiting",))]
+    d = planned(w)
+    (tmp_path / "secret.txt").write_text("TOP-SECRET")
+    (d / "plan.md").unlink()
+    (d / "plan.md").symlink_to(tmp_path / "secret.txt")
+    w.poll()
+    assert "TOP-SECRET" not in json.dumps(kb.board_json(w.cfg, w.st))

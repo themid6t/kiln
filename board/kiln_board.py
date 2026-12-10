@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -539,7 +540,11 @@ def start_build(runner, cfg, st, repo, issue):
     slug = f"issue-{n}"
     wt = cfg.state_dir / "wt" / f"{repo.replace('/', '-')}-{n}"
     d = wt / ".kiln" / slug
-    if not (d / "plan.md").exists():
+    try:
+        has_plan = read(wt, f".kiln/{slug}/plan.md") is not None
+    except UnsafeFile as e:
+        return fail(runner, cfg, st, repo, issue, str(e))
+    if not has_plan:
         return fail(runner, cfg, st, repo, issue, "no plan; re-add kiln")
     try:
         set_state(runner, repo, issue, "kiln:building")
@@ -579,7 +584,7 @@ def start_build(runner, cfg, st, repo, issue):
         fail(runner, cfg, st, repo, issue, str(e))
 
 
-def finish_build(runner, cfg, run, d):
+def finish_build(runner, cfg, run):
     n, repo, wt = run.issue["number"], run.repo, run.wt
     clone, ref = str(cfg.repos[repo]), f"refs/kiln/issue-{n}"
     # bring the branch into the user's clone under refs/kiln/*; their branches stay untouched
@@ -596,7 +601,7 @@ def finish_build(runner, cfg, run, d):
     runner.run(["git", "-C", clone, "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
                 "origin", f"{ref}:refs/heads/{branch}"])
     body = cfg.state_dir / f"pr-{repo.replace('/', '-')}-{n}.md"
-    body.write_text(f"{read(d / 'record.md') or 'no record'}\n\nCloses #{n}")
+    body.write_text(f"{read(wt, f'.kiln/{run.slug}/record.md') or 'no record'}\n\nCloses #{n}")
     url = runner.run(["gh", "pr", "create", "--repo", repo, "--base", run.default, "--head", branch,
                       "--title", f"kiln: issue #{n}", "--body-file", str(body)]).strip()
     data = load_state(cfg.state_dir)
@@ -607,19 +612,45 @@ def finish_build(runner, cfg, run, d):
     drop_ref(runner, cfg, repo, n)
 
 
-def read(path):
+MAX_READ = 1 << 20
+
+
+class UnsafeFile(Exception):
+    pass
+
+
+def read(root, rel):
+    """Text of `rel` under the work dir `root`, or None if absent. Anything a run could have
+    planted (a symlink in any component, a FIFO, a huge file) raises UnsafeFile instead."""
+    cur = os.path.realpath(root)
+    parts = rel.split("/")
+    for i, name in enumerate(parts):
+        cur = os.path.join(cur, name)
+        try:
+            mode = os.lstat(cur).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if stat.S_ISLNK(mode) or not (stat.S_ISREG if i == len(parts) - 1 else stat.S_ISDIR)(mode):
+            raise UnsafeFile(f"unsafe file: {rel}")
     try:
-        return Path(path).read_text()
+        fd = os.open(cur, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
-        return None
+        raise UnsafeFile(f"unsafe file: {rel}") from None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise UnsafeFile(f"unsafe file: {rel}")
+        data = f.read(MAX_READ + 1)
+    if len(data) > MAX_READ:
+        raise UnsafeFile(f"unsafe file (too big): {rel}")
+    return data.decode(errors="replace")
 
 
 def reap(runner, cfg, st):
     for key, run in list(st.running.items()):
-        d = run.wt / ".kiln" / run.slug
+        rel = f".kiln/{run.slug}/"
         n = run.issue["number"]
         try:
-            stage = read(d / "stage")
+            stage = read(run.wt, rel + "stage")
             if stage is not None and stage != run.stage:
                 run.stage = stage
                 status(runner, cfg.state_dir, run.repo, n,
@@ -629,40 +660,43 @@ def reap(runner, cfg, st):
                 continue
             del st.running[key]
             shutil.rmtree(run.tmp, ignore_errors=True)
-            result = (read(d / "result") or "").strip()
+            result = (read(run.wt, rel + "result") or "").strip()
             if result != "done":
                 reason = clean_line(result) or f"claude exited with code {code} and wrote no result (sandbox needs bubblewrap and socat?)"
                 fail(runner, cfg, st, run.repo, run.issue, reason)
             elif run.kind == "plan":
-                finish_plan(runner, cfg, run, d)
+                finish_plan(runner, cfg, run)
             else:
-                finish_build(runner, cfg, run, d)
+                finish_build(runner, cfg, run)
         except Exception as e:  # noqa: BLE001
             fail(runner, cfg, st, run.repo, run.issue, str(e))
 
 
-def finish_plan(runner, cfg, run, d):
+def finish_plan(runner, cfg, run):
     n = run.issue["number"]
-    if not (d / "plan.md").exists():
+    plan = read(run.wt, f".kiln/{run.slug}/plan.md")
+    if plan is None:
         raise RuntimeError("run said done but wrote no plan.md")
+    body = cfg.state_dir / f"plan-{run.repo.replace('/', '-')}-{n}.md"  # board-owned copy for gh
+    body.write_text(plan)
     runner.run(["gh", "api", "-X", "POST", f"repos/{run.repo}/issues/{n}/comments",
-                "-F", f"body=@{d / 'plan.md'}"])
+                "-F", f"body=@{body}"])
     set_state(runner, run.repo, run.issue, "kiln:waiting", live=True)
     status(runner, cfg.state_dir, run.repo, n, "plan posted: add the `kiln:approved` label to build it")
-
-
-def _wt_dir(cfg, repo, n):
-    return cfg.state_dir / "wt" / f"{repo.replace('/', '-')}-{n}" / ".kiln" / f"issue-{n}"
 
 
 def board_json(cfg, st):
     prs = load_state(cfg.state_dir)
     items = []
     for key, c in list(st.board.items()):
-        d = _wt_dir(cfg, c["repo"], c["number"])
-        stage = read(d / "stage")
+        wt = cfg.state_dir / "wt" / f"{c['repo'].replace('/', '-')}-{c['number']}"
+        rel = f".kiln/issue-{c['number']}/"
+        try:
+            stage, plan = read(wt, rel + "stage"), read(wt, rel + "plan.md")
+        except UnsafeFile:
+            stage = plan = None
         items.append({**c, "stage": clean_line(stage) if stage is not None else None,
-                      "plan": read(d / "plan.md"), "pr_url": prs.get(key, {}).get("pr")})
+                      "plan": plan, "pr_url": prs.get(key, {}).get("pr")})
     return {"repos": list(cfg.repos), "items": items}
 
 
