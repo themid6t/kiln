@@ -1,3 +1,4 @@
+import http.client
 import json
 import sys
 from pathlib import Path
@@ -15,9 +16,11 @@ class Fake:
 
     def __init__(self, handler=None):
         self.calls, self.spawned, self.procs, self.handler = [], [], [], handler
+        self.stdins = []
 
     def run(self, args, cwd=None, stdin=None):
         self.calls.append(list(args))
+        self.stdins.append(stdin)
         out = self.handler(list(args)) if self.handler else ""
         return "" if out is None else out
 
@@ -152,6 +155,7 @@ class World:
     def __init__(self, tmp_path, max_runs=2, fail=None):
         self.tmp = tmp_path
         self.issues = {}  # label -> [issue]
+        self.closed = {}  # label -> [issue]
         self.fail = fail or {}  # argv prefix tuple -> error string
         self.f = Fake(self.handler)
         self.cfg = kb.Config(Path("/k"), {"o/r": tmp_path / "clone"}, 60, max_runs,
@@ -163,7 +167,8 @@ class World:
             if tuple(a[: len(prefix)]) == prefix:
                 raise kb.RunError(a, err)
         if a[:3] == ["gh", "issue", "list"]:
-            return json.dumps(self.issues.get(a[a.index("--label") + 1], []))
+            src = self.closed if a[a.index("--state") + 1] == "closed" else self.issues
+            return json.dumps(src.get(a[a.index("--label") + 1], []))
         if a[:3] == ["gh", "repo", "view"]:
             return "main\n"
         if "show" in a:
@@ -227,7 +232,7 @@ def test_claude_argv_is_fixed(tmp_path):
     assert cwd == w.wt()
     assert log == w.cfg.state_dir / "logs" / "o-r-5-plan.log"
     lists = [c for c in w.f.calls if c[:3] == ["gh", "issue", "list"]]
-    assert lists and all(c[c.index("--json") + 1] == LIST_JSON for c in lists)
+    assert lists and all(c[c.index("--json") + 1] in (LIST_JSON, LIST_JSON + ",closedAt") for c in lists)
     assert not any("comments" in x for c in lists for x in c)
     assert any(c[:2] == ["git", "-C"] and c[3:5] == ["show", "origin/main:CLAUDE.md"]
                for c in w.f.calls)
@@ -494,3 +499,155 @@ def test_once_waits_for_runs(tmp_path):
     kb.once(w.f, w.cfg, w.st, sleep=fake_sleep)
     assert sleeps and w.st.running == {}
     assert added(w.edits()[-1]) == "kiln:waiting"
+
+
+# ---- task 4: web view ----
+
+@pytest.fixture
+def api(tmp_path):
+    w = World(tmp_path)
+    w.cfg.port = 0
+    server = kb.serve(w.cfg, w.st, w.f)
+    w.port = server.server_address[1]
+
+    def req(method, path, body=None, headers=None, token=True, raw=None):
+        h = {"Host": f"127.0.0.1:{w.port}"}
+        if method == "POST":
+            h["Content-Type"] = "application/json"
+            if token:
+                h["X-Kiln-Token"] = kb.TOKEN
+        h.update(headers or {})
+        c = http.client.HTTPConnection("127.0.0.1", w.port, timeout=5)
+        c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
+        if method == "POST" and "Content-Length" not in h:
+            h["Content-Length"] = str(len(data))
+        for k, v in h.items():
+            c.putheader(k, v)
+        c.endheaders(data if "Content-Length" not in (headers or {}) else b"")
+        r = c.getresponse()
+        text = r.read().decode()
+        c.close()
+        return r.status, text
+
+    w.req = req
+    yield w
+    server.shutdown()
+    server.server_close()
+
+
+def test_bad_host_is_403(api):
+    assert api.req("GET", "/api/board", headers={"Host": "evil.com"})[0] == 403
+    assert api.req("GET", "/api/board", headers={"Host": f"127.0.0.1:{api.port + 1}"})[0] == 403
+    assert api.req("POST", "/api/approve", {"repo": "o/r", "number": 1}, headers={"Host": "evil.com"})[0] == 403
+    assert api.req("GET", "/api/board", headers={"Host": f"localhost:{api.port}"})[0] == 200
+    assert api.f.calls == []
+
+
+def test_post_needs_token_json_and_size(api):
+    ok = {"repo": "o/r", "number": 1}
+    assert api.req("POST", "/api/approve", ok, token=False)[0] == 403
+    assert api.req("POST", "/api/approve", ok, headers={"X-Kiln-Token": "nope"})[0] == 403
+    assert api.req("POST", "/api/approve", raw=b"repo=o/r", headers={"Content-Type": "text/plain"})[0] == 415
+    assert api.req("POST", "/api/approve", raw=b"{nope")[0] == 400
+    assert api.req("POST", "/api/approve", headers={"Content-Length": str(65 * 1024)})[0] == 413
+    assert api.f.calls == []
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/api/approve", {"repo": "evil/x", "number": 1}),
+    ("/api/approve", {"repo": "o/r", "number": "1; rm"}),
+    ("/api/approve", {"repo": "o/r", "number": 0}),
+    ("/api/approve", {"repo": "o/r", "number": True}),
+    ("/api/retry", {"repo": "o/r"}),
+    ("/api/request", {"repo": "o/r", "title": "", "kind": "feature"}),
+    ("/api/request", {"repo": "o/r", "title": "x" * 257, "kind": "feature"}),
+    ("/api/request", {"repo": "o/r", "title": "x", "kind": "epic"}),
+    ("/api/request", {"repo": "o/r", "title": "x", "kind": "bug", "body": 5}),
+])
+def test_bad_input_is_400_without_gh(api, path, body):
+    status, text = api.req("POST", path, body)
+    assert status == 400 and "error" in json.loads(text)
+    assert api.f.calls == []
+
+
+def test_request_issue_argv(api):
+    status, text = api.req("POST", "/api/request",
+                           {"repo": "o/r", "title": "--repo evil/x", "body": "b `x`", "kind": "bug"})
+    assert (status, json.loads(text)) == (200, {"ok": True})
+    assert api.f.calls == [["gh", "issue", "create", "--repo", "o/r", "--title=--repo evil/x",
+                            "--body-file", "-", "--label", "kiln", "--label", "bug"]]
+    assert api.f.stdins == ["b `x`"]
+    api.f.calls.clear()
+    api.req("POST", "/api/request", {"repo": "o/r", "title": "t", "kind": "feature"})
+    assert api.f.calls[0][-2:] == ["--label", "kiln"] and "bug" not in api.f.calls[0]
+
+
+def test_approve_and_retry_argv(api):
+    assert api.req("POST", "/api/approve", {"repo": "o/r", "number": 4})[0] == 200
+    assert api.req("POST", "/api/retry", {"repo": "o/r", "number": 4})[0] == 200
+    assert api.f.calls == [
+        ["gh", "issue", "edit", "4", "--repo", "o/r", "--add-label", "kiln:approved"],
+        ["gh", "issue", "edit", "4", "--repo", "o/r", "--add-label", "kiln"],
+    ]
+
+
+def test_gh_failure_is_reported(api):
+    def boom(a):
+        raise kb.RunError(a, "nope")
+
+    api.f.handler = boom
+    status, text = api.req("POST", "/api/approve", {"repo": "o/r", "number": 4})
+    assert status == 502 and "nope" in json.loads(text)["error"]
+
+
+def test_index_has_token(api):
+    status, text = api.req("GET", "/")
+    assert status == 200 and kb.TOKEN in text and "{{TOKEN}}" not in text
+    assert 'name="kiln-token"' in text
+    assert api.req("GET", "/nope")[0] == 404
+
+
+def test_board_columns_and_no_gh_calls(api):
+    for label, col in [("kiln", "Requests"), ("kiln:planning", "Planning"),
+                       ("kiln:waiting", "Waiting for you"), ("kiln:building", "Building"),
+                       ("kiln:pr", "Ready to review"), ("kiln:needs-you", "Needs you")]:
+        api.issues[label] = [issue(len(api.issues) + 10, labels=(label,))]
+    api.issues["kiln:planning"][0]["labels"].append({"name": "kiln:needs-you"})  # precedence
+    api.closed["kiln:pr"] = [dict(issue(99, labels=("kiln:pr",)), closedAt="2026-01-02T00:00:00Z")]
+    api.cfg.max_runs = 0  # nothing gets claimed, so `kiln` stays a request
+    for n, kind in ((11, "plan"), (13, "build")):  # pretend these runs are live
+        api.st.running[f"o/r#{n}"] = kb.Run(FakeProc(), kind, "o/r", {}, api.wt(n), f"issue-{n}")
+    api.poll()
+    d = api.wt(11) / ".kiln/issue-11"  # stage + plan for one tracked issue
+    d.mkdir(parents=True)
+    (d / "stage").write_text("checking `x`\nmore")
+    (d / "plan.md").write_text("# the plan")
+    kb.save_state(api.cfg.state_dir, {"o/r#14": {"pr": PR_URL}})
+    api.f.calls.clear()
+    status, text = api.req("GET", "/api/board")
+    assert status == 200 and api.f.calls == []
+    data = json.loads(text)
+    assert data["repos"] == ["o/r"]
+    by = {i["number"]: i for i in data["items"]}
+    assert {i["column"] for i in data["items"]} >= {
+        "Requests", "Waiting for you", "Building", "Ready to review", "Needs you", "Done"}
+    assert by[99]["column"] == "Done"
+    assert by[11]["column"] == "Needs you"  # needs-you beats planning
+    assert set(by[11]) == {"column", "title", "repo", "number", "url", "updatedAt",
+                           "stage", "plan", "pr_url"}
+    assert by[11]["stage"] == "checking x" and by[11]["plan"] == "# the plan"
+    assert by[14]["pr_url"] == PR_URL and by[12]["pr_url"] is None and by[12]["stage"] is None
+
+
+def test_diff_only_for_prs_we_opened_and_cached(api):
+    kb.save_state(api.cfg.state_dir, {"o/r#5": {"pr": PR_URL}})
+    api.f.handler = lambda a: "DIFF TEXT" if a[:3] == ["gh", "pr", "diff"] else ""
+    status, text = api.req("GET", "/api/diff?repo=o/r&pr=9")
+    assert status == 200 and json.loads(text) == {"diff": "DIFF TEXT"}
+    assert api.f.calls == [["gh", "pr", "diff", "9", "--repo", "o/r", "--color", "never"]]
+    api.req("GET", "/api/diff?repo=o/r&pr=9")
+    assert len(api.f.calls) == 1
+    for q in ("repo=o/r&pr=10", "repo=evil/x&pr=9", "repo=o/r&pr=x", "pr=9"):
+        assert api.req("GET", "/api/diff?" + q)[0] == 404
+    assert len(api.f.calls) == 1
