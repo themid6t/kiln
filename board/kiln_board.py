@@ -141,10 +141,21 @@ def status(runner, state_dir, repo, n, text):
     save_state(state_dir, data)
 
 
-def claude_argv(cfg, prompt, handbook_text):
+GIT_PLAN = ("log", "show", "diff", "status", "ls-files")
+GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge", "worktree",
+             "rev-parse", "ls-files", "restore")
+NEVER = ("Bash(git push:*)", "Bash(git config:*)", "Bash(git remote:*)")
+
+
+def claude_argv(cfg, prompt, handbook_text, kind):
+    """kind is "plan" (read-only git, no handbook commands) or "build"."""
     if cfg.claude_args is not None:
         return ["claude", "-p", prompt, *cfg.claude_args]
-    allowed = ["Bash(git:*)"]
+    base = ["claude", "-p", prompt, "--plugin-dir", str(cfg.plugin_dir),
+            "--permission-mode", "acceptEdits"]
+    if kind == "plan":
+        return base + ["--allowedTools", *(f"Bash(git {c}:*)" for c in GIT_PLAN)]
+    allowed = [f"Bash(git {c}:*)" for c in GIT_BUILD]
     m = re.search(r"^## Kiln\s*$(.*?)(?=^## |\Z)", handbook_text, re.MULTILINE | re.DOTALL)
     if m:
         vals = {}
@@ -154,8 +165,7 @@ def claude_argv(cfg, prompt, handbook_text):
             cmd = vals.get(k, "").split(",")[0].strip()
             if cmd and cmd != "none":
                 allowed.append(f"Bash({cmd}:*)")
-    return ["claude", "-p", prompt, "--plugin-dir", str(cfg.plugin_dir),
-            "--permission-mode", "acceptEdits", "--allowedTools", *allowed]
+    return base + ["--allowedTools", *allowed, "--disallowedTools", *NEVER]
 
 
 LIST_FIELDS = "number,title,body,labels,url,updatedAt"
@@ -321,7 +331,7 @@ def start_plan(runner, cfg, st, repo, issue):
         write_request(d / "request.md", issue["title"], issue["body"] or "")
         for stale in ("stage", "result"):
             (d / stale).unlink(missing_ok=True)
-        argv = claude_argv(cfg, f"/kiln:run --plan-only {slug}", handbook_text(runner, clone, default))
+        argv = claude_argv(cfg, f"/kiln:run --plan-only {slug}", handbook_text(runner, clone, default), "plan")
         log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-plan.log"
         proc = runner.spawn(argv, wt, log_path)
         st.running[f"{repo}#{n}"] = Run(proc, "plan", repo, issue, wt, slug)
@@ -346,7 +356,7 @@ def start_build(runner, cfg, st, repo, issue):
             (d / stale).unlink(missing_ok=True)
         clone = cfg.repos[repo]
         default = default_branch(runner, repo)
-        argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default))
+        argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default), "build")
         log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-build.log"
         proc = runner.spawn(argv, wt, log_path)
         st.running[f"{repo}#{n}"] = Run(proc, "build", repo, issue, wt, slug, default=default)
@@ -357,14 +367,17 @@ def start_build(runner, cfg, st, repo, issue):
 
 def finish_build(runner, cfg, run, d):
     n, repo, wt = run.issue["number"], run.repo, run.wt
-    changed = runner.run(["git", "-C", str(wt), "diff", "--name-only",
-                          f"origin/{run.default}...HEAD"]).split()
+    changed = [p for p in runner.run(["git", "-C", str(wt), "diff", "--name-only", "-z", "--no-renames",
+                                      f"origin/{run.default}...HEAD"]).split("\0") if p]
     if not changed:
         raise RuntimeError("run said done but changed nothing")
-    if any(p.startswith(".kiln/") for p in changed):
-        raise RuntimeError("branch changes files under .kiln/; not pushing")
+    bad = [p for p in changed if p.lower().startswith((".kiln/", ".github/", ".claude/"))
+           or p.lower().rsplit("/", 1)[-1] == "claude.md"]
+    if bad:
+        raise RuntimeError(f"branch changes protected paths ({', '.join(bad[:3])}); not pushing")
     branch = f"kiln/issue-{n}"
-    runner.run(["git", "-C", str(wt), "push", "-u", "origin", branch])
+    runner.run(["git", "-C", str(wt), "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
+                "-u", "origin", branch])
     body = cfg.state_dir / f"pr-{repo.replace('/', '-')}-{n}.md"
     body.write_text(f"{read(d / 'record.md') or 'no record'}\n\nCloses #{n}")
     url = runner.run(["gh", "pr", "create", "--repo", repo, "--base", run.default, "--head", branch,
@@ -454,6 +467,8 @@ def serve(cfg, st, runner):
             self.send_header("Content-Type", ctype + "; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)

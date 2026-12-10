@@ -121,24 +121,40 @@ def test_status_post_then_patch(tmp_path):
     assert all("--edit-last" not in c for c in f.calls)
 
 
-def test_claude_argv_for_own_handbook(tmp_path):
+GIT_READ = ["Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)",
+            "Bash(git ls-files:*)"]
+GIT_BUILD = [f"Bash(git {c}:*)" for c in (
+    "add", "commit", "status", "diff", "log", "show", "switch", "merge", "worktree",
+    "rev-parse", "ls-files", "restore")]
+
+
+def test_claude_argv_plan_is_read_only_git_and_no_handbook_commands(tmp_path):
     cfg = kb.Config(Path("/k"), {}, 60, 2, tmp_path, 7878, None)
-    argv = kb.claude_argv(cfg, "PROMPT", (ROOT / "CLAUDE.md").read_text())
+    argv = kb.claude_argv(cfg, "PROMPT", (ROOT / "CLAUDE.md").read_text(), "plan")
+    assert argv == ["claude", "-p", "PROMPT", "--plugin-dir", "/k", "--permission-mode",
+                    "acceptEdits", "--allowedTools", *GIT_READ]
+    assert "Bash(git:*)" not in argv and not any("pytest" in x for x in argv)
+
+
+def test_claude_argv_build_lists_git_subcommands_and_denies_push(tmp_path):
+    cfg = kb.Config(Path("/k"), {}, 60, 2, tmp_path, 7878, None)
+    argv = kb.claude_argv(cfg, "PROMPT", (ROOT / "CLAUDE.md").read_text(), "build")
     assert argv == [
         "claude", "-p", "PROMPT", "--plugin-dir", "/k", "--permission-mode", "acceptEdits",
-        "--allowedTools", "Bash(git:*)",
+        "--allowedTools", *GIT_BUILD,
         "Bash(uv run --with ruff ruff check board:*)",
         "Bash(uv run --with pytest pytest -q board:*)",
         "Bash(uv run board/kiln_board.py --help:*)",
+        "--disallowedTools", "Bash(git push:*)", "Bash(git config:*)", "Bash(git remote:*)",
     ]
+    assert "Bash(git:*)" not in argv
 
 
 def test_claude_argv_override_and_no_handbook(tmp_path):
     cfg = kb.Config(Path("/k"), {}, 60, 2, tmp_path, 7878, ["--x", "y"])
-    assert kb.claude_argv(cfg, "P", "") == ["claude", "-p", "P", "--x", "y"]
+    assert kb.claude_argv(cfg, "P", "", "plan") == ["claude", "-p", "P", "--x", "y"]
     cfg.claude_args = None
-    assert kb.claude_argv(cfg, "P", "")[-1] == "Bash(git:*)"
-
+    assert kb.claude_argv(cfg, "P", "", "build")[-4] == "--disallowedTools"
 
 
 HANDBOOK = "## Kiln\n- test: pytest -q\n"
@@ -227,7 +243,7 @@ def test_claude_argv_is_fixed(tmp_path):
     w.issues["kiln"] = [issue()]
     w.poll()
     argv, cwd, log = w.f.spawned[0]
-    assert argv == kb.claude_argv(w.cfg, "/kiln:run --plan-only issue-5", HANDBOOK)
+    assert argv == kb.claude_argv(w.cfg, "/kiln:run --plan-only issue-5", HANDBOOK, "plan")
     assert cwd == w.wt()
     assert log == w.cfg.state_dir / "logs" / "o-r-5-plan.log"
     lists = [c for c in w.f.calls if c[:3] == ["gh", "issue", "list"]]
@@ -346,6 +362,11 @@ def test_worktree_add_failure_goes_to_needs_you(tmp_path):
 PR_URL = "https://github.com/o/r/pull/9"
 
 
+def push_call(w, n=5):
+    return ["git", "-C", str(w.wt(n)), "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
+            "-u", "origin", f"kiln/issue-{n}"]
+
+
 def planned(w, n=5, diff="src/a.py\n", record="# record"):
     """A worktree that already holds a plan, as left by a finished plan run."""
     d = w.wt(n) / ".kiln" / f"issue-{n}"
@@ -358,7 +379,8 @@ def planned(w, n=5, diff="src/a.py\n", record="# record"):
 
     def h(a):
         if "diff" in a and "--name-only" in a:
-            return diff
+            assert "-z" in a and "--no-renames" in a
+            return diff.replace("\n", "\0")
         if a[:3] == ["gh", "pr", "create"]:
             return PR_URL + "\n"
         return base(a)
@@ -381,7 +403,7 @@ def test_approved_builds_then_opens_pr(tmp_path):
     w.issues["kiln:approved"] = [approved()]
     w.poll()
     argv, cwd, log = w.f.spawned[0]
-    assert argv == kb.claude_argv(w.cfg, "/kiln:run --from-plan issue-5", HANDBOOK)
+    assert argv == kb.claude_argv(w.cfg, "/kiln:run --from-plan issue-5", HANDBOOK, "build")
     assert cwd == w.wt() and log.name == "o-r-5-build.log"
     assert added(w.edits()[0]) == "kiln:building" and w.edits()[0][-1] == "kiln:waiting,kiln:approved"
     (d / "result").write_text("done\n")
@@ -389,7 +411,7 @@ def test_approved_builds_then_opens_pr(tmp_path):
     w.reap()
     flat = [x for c in w.f.calls for x in c]
     assert "--force" not in flat and "-f" not in flat
-    assert ["git", "-C", str(w.wt()), "push", "-u", "origin", "kiln/issue-5"] in w.f.calls
+    assert push_call(w) in w.f.calls
     pr = next(c for c in w.f.calls if c[:3] == ["gh", "pr", "create"])
     assert pr[pr.index("--title") + 1] == "kiln: issue #5"
     assert pr[pr.index("--base") + 1] == "main" and pr[pr.index("--head") + 1] == "kiln/issue-5"
@@ -397,7 +419,7 @@ def test_approved_builds_then_opens_pr(tmp_path):
     assert kb.load_state(w.cfg.state_dir)["o/r#5"]["pr"] == PR_URL
     assert PR_URL in w.status_text()
     assert added(w.edits()[-1]) == "kiln:pr"
-    assert w.f.calls.index(["git", "-C", str(w.wt()), "push", "-u", "origin", "kiln/issue-5"]) < \
+    assert w.f.calls.index(push_call(w)) < \
         w.f.calls.index(pr)
 
 
@@ -441,6 +463,21 @@ def test_diff_touching_kiln_dir_blocks_push(tmp_path):
     w.reap()
     assert not any("push" in c or c[:3] == ["gh", "pr", "create"] for c in w.f.calls)
     assert added(w.edits()[-1]) == "kiln:needs-you"
+
+
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".claude/settings.json", "CLAUDE.md",
+                                  "sub/dir/CLAUDE.md", ".GitHub/x"])
+def test_diff_touching_protected_paths_blocks_push(tmp_path, path):
+    w = World(tmp_path)
+    d = planned(w, diff=f"src/a.py\n{path}\n")
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    (d / "result").write_text("done")
+    w.f.procs[0].code = 0
+    w.reap()
+    assert not any("push" in c or c[:3] == ["gh", "pr", "create"] for c in w.f.calls)
+    assert added(w.edits()[-1]) == "kiln:needs-you"
+    assert path in w.status_text()
 
 
 def test_empty_diff_and_failed_push_go_to_needs_you(tmp_path):
@@ -595,6 +632,17 @@ def test_gh_failure_is_reported(api):
     api.f.handler = boom
     status, text = api.req("POST", "/api/approve", {"repo": "o/r", "number": 4})
     assert status == 502 and "nope" in json.loads(text)["error"]
+
+
+def test_frame_and_embed_headers_on_every_response(api):
+    c = http.client.HTTPConnection("127.0.0.1", api.port, timeout=5)
+    for path in ("/", "/api/board", "/nope"):
+        c.request("GET", path, headers={"Host": f"127.0.0.1:{api.port}"})
+        r = c.getresponse()
+        r.read()
+        assert r.getheader("X-Frame-Options") == "DENY", path
+        assert r.getheader("Content-Security-Policy") == "frame-ancestors 'none'", path
+    c.close()
 
 
 def test_index_has_token(api):
