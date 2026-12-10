@@ -226,6 +226,7 @@ class World:
         self.events = {}  # issue number -> label events; default: alice labelled everything
         self.perm = {}  # login -> permission string, or "404" for a non-collaborator
         self.edited = {}  # issue number -> lastEditedAt
+        self.head = "abc"  # what `git rev-parse HEAD` says in every work clone
 
     def handler(self, a):
         for prefix, err in self.fail.items():
@@ -246,6 +247,8 @@ class World:
             live.append(a[a.index("--add-label") + 1])
         if a[:3] == ["gh", "repo", "view"]:
             return "main\n"
+        if "rev-parse" in a:
+            return self.head + "\n"
         if "show" in a:
             return HANDBOOK
         if a[:3] == ["gh", "api", "graphql"]:
@@ -289,9 +292,15 @@ def test_claim_precedes_everything(tmp_path):
     later = [i for i, c in enumerate(calls)
              if c[0] in ("git", "claude") or c[:3] == ["gh", "repo", "view"]]
     assert later and all(claim < i for i in later)
-    assert any(c[:3] == ["git", "-C", str(tmp_path / "clone")] and "worktree" in c for c in calls)
-    wadd = next(c for c in calls if "worktree" in c and "add" in c)
-    assert wadd[-4:] == ["-B", "kiln/issue-5", str(w.wt()), "origin/main"]
+    clone, wt = str(tmp_path / "clone"), str(w.wt())
+    assert not any("worktree" in c for c in calls)
+    steps = [["git", "clone", "--quiet", "--no-local", "--no-checkout", clone, wt],
+             ["git", "-C", wt, "fetch", "--quiet", "--no-tags", "origin",
+              "+refs/remotes/origin/main:refs/remotes/origin/main"],
+             ["git", "-C", wt, "switch", "--quiet", "-C", "kiln/issue-5", "origin/main"],
+             ["git", "-C", wt, "rev-parse", "HEAD"]]
+    assert [calls.index(c) for c in steps] == sorted(calls.index(c) for c in steps)
+    assert kb.load_state(w.cfg.state_dir)["o/r#5"]["head"] == "abc"
 
 
 def test_hostile_text_only_in_request_md(tmp_path):
@@ -419,8 +428,8 @@ def test_list_failure_does_not_end_poll(tmp_path):
     assert w.f.spawned == []
 
 
-def test_worktree_add_failure_goes_to_needs_you(tmp_path):
-    w = World(tmp_path, fail={("git", "-C", str(tmp_path / "clone"), "worktree", "add"): "fatal: boom"})
+def test_clone_failure_goes_to_needs_you(tmp_path):
+    w = World(tmp_path, fail={("git", "clone"): "fatal: boom"})
     w.issues["kiln"] = [issue()]
     w.poll()
     last = w.edits()[-1]
@@ -434,14 +443,22 @@ PR_URL = "https://github.com/o/r/pull/9"
 
 
 def push_call(w, n=5):
-    return ["git", "-C", str(w.wt(n)), "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
-            "-u", "origin", f"kiln/issue-{n}"]
+    return ["git", "-C", str(w.cfg.repos["o/r"]), "-c", "core.hooksPath=/dev/null", "push",
+            "--no-verify", "origin", f"refs/kiln/issue-{n}:refs/heads/kiln/issue-{n}"]
+
+
+def fetch_call(w, n=5):
+    return ["git", "-C", str(w.cfg.repos["o/r"]), "fetch", "--no-tags", str(w.wt(n)),
+            f"+kiln/issue-{n}:refs/kiln/issue-{n}"]
 
 
 def planned(w, n=5, diff="src/a.py\n", record="# record"):
     """A worktree that already holds a plan, as left by a finished plan run."""
     d = w.wt(n) / ".kiln" / f"issue-{n}"
     d.mkdir(parents=True)
+    data = kb.load_state(w.cfg.state_dir)
+    data[f"o/r#{n}"] = {"head": "abc"}
+    kb.save_state(w.cfg.state_dir, data)
     (d / "plan.md").write_text("# plan")
     (d / "request.md").write_text("original request")
     if record:
@@ -490,8 +507,50 @@ def test_approved_builds_then_opens_pr(tmp_path):
     assert kb.load_state(w.cfg.state_dir)["o/r#5"]["pr"] == PR_URL
     assert PR_URL in w.status_text()
     assert added(w.edits()[-1]) == "kiln:pr"
-    assert w.f.calls.index(push_call(w)) < \
-        w.f.calls.index(pr)
+    diff = ["git", "-C", str(w.cfg.repos["o/r"]), "diff", "--name-only", "-z", "--no-renames",
+            "origin/main...refs/kiln/issue-5"]
+    i = [w.f.calls.index(c) for c in (fetch_call(w), diff, push_call(w), pr)]
+    assert i == sorted(i)
+    assert not any("push" in c and str(w.wt()) in c for c in w.f.calls)  # never from the work clone
+
+
+def test_build_start_resets_cleans_and_checks_the_work_dir(tmp_path):
+    w = World(tmp_path)
+    planned(w)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    wt = str(w.wt())
+    steps = [["git", "-C", wt, "rev-parse", "HEAD"], ["git", "-C", wt, "reset", "-q", "--hard"],
+             ["git", "-C", wt, "clean", "-qffdx", "-e", ".kiln"],
+             ["git", "-C", wt, "status", "--porcelain", "-z", "--ignored"], w.f.spawned[0][0]]
+    i = [w.f.calls.index(c) for c in steps]
+    assert i == sorted(i)
+
+
+@pytest.mark.parametrize("why,head,left", [
+    ("stray file", "abc", "?? evil.py\0"), ("stray ignored file", "abc", "!! .git-hook\0"),
+    ("head moved", "def", ""), ("no head recorded", None, "")])
+def test_build_refuses_dirty_or_moved_work_dir(tmp_path, why, head, left):
+    w = World(tmp_path)
+    planned(w)
+    if head is None:
+        kb.save_state(w.cfg.state_dir, {})
+    w.head = "def" if head == "def" else "abc"
+    base = w.f.handler
+    w.f.handler = lambda a: left if "--porcelain" in a else base(a)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    assert w.f.spawned == [] and added(w.edits()[-1]) == "kiln:needs-you"
+
+
+def test_build_allows_only_kiln_dir_leftovers(tmp_path):
+    w = World(tmp_path)
+    planned(w)
+    base = w.f.handler
+    w.f.handler = lambda a: "?? .kiln/\0!! .kiln/tmp/\0" if "--porcelain" in a else base(a)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    assert len(w.f.spawned) == 1
 
 
 def test_issue_edit_during_build_leaves_request_untouched(tmp_path):

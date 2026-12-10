@@ -434,9 +434,17 @@ def start_plan(runner, cfg, st, repo, issue):
         runner.run(["git", "-C", str(clone), "fetch", "origin"])
         wt = cfg.state_dir / "wt" / f"{repo.replace('/', '-')}-{n}"
         if wt.exists():
-            runner.run(["git", "-C", str(clone), "worktree", "remove", "--force", str(wt)])
-        runner.run(["git", "-C", str(clone), "worktree", "add", "-B", f"kiln/issue-{n}",
-                    str(wt), f"origin/{default}"])
+            shutil.rmtree(wt)
+        # a standalone clone: its .git is inside the work dir, so nothing a run does can reach
+        # the user's clone (hooks, config)
+        runner.run(["git", "clone", "--quiet", "--no-local", "--no-checkout", str(clone), str(wt)])
+        g = ["git", "-C", str(wt)]
+        runner.run(g + ["fetch", "--quiet", "--no-tags", "origin",
+                        f"+refs/remotes/origin/{default}:refs/remotes/origin/{default}"])
+        runner.run(g + ["switch", "--quiet", "-C", f"kiln/issue-{n}", f"origin/{default}"])
+        data = load_state(cfg.state_dir)
+        data.setdefault(f"{repo}#{n}", {})["head"] = runner.run(g + ["rev-parse", "HEAD"]).strip()
+        save_state(cfg.state_dir, data)
         slug = f"issue-{n}"
         d = wt / ".kiln" / slug
         write_request(d / "request.md", issue["title"], issue["body"] or "")
@@ -464,6 +472,17 @@ def start_build(runner, cfg, st, repo, issue):
         return log(f"{repo}#{n}: claim failed, will retry: {e}")
     try:
         need_sandbox(cfg)
+        g = ["git", "-C", str(wt)]
+        if runner.run(g + ["rev-parse", "HEAD"]).strip() != load_state(cfg.state_dir).get(
+                f"{repo}#{n}", {}).get("head"):
+            raise RuntimeError("the work clone's HEAD moved during planning; re-add kiln")
+        # whatever planning left behind (edits, ignored files, hooks) must not reach the build
+        runner.run(g + ["reset", "-q", "--hard"])
+        runner.run(g + ["clean", "-qffdx", "-e", ".kiln"])
+        left = [e[3:] for e in runner.run(g + ["status", "--porcelain", "-z", "--ignored"]).split("\0")
+                if e and not e[3:].startswith(".kiln/")]
+        if left:
+            raise RuntimeError(f"planning left files outside .kiln/ ({', '.join(left[:3])}); re-add kiln")
         for stale in ("stage", "result"):
             (d / stale).unlink(missing_ok=True)
         clone = cfg.repos[repo]
@@ -479,8 +498,11 @@ def start_build(runner, cfg, st, repo, issue):
 
 def finish_build(runner, cfg, run, d):
     n, repo, wt = run.issue["number"], run.repo, run.wt
-    changed = [p for p in runner.run(["git", "-C", str(wt), "diff", "--name-only", "-z", "--no-renames",
-                                      f"origin/{run.default}...HEAD"]).split("\0") if p]
+    clone, ref = str(cfg.repos[repo]), f"refs/kiln/issue-{n}"
+    # bring the branch into the user's clone under refs/kiln/*; their branches stay untouched
+    runner.run(["git", "-C", clone, "fetch", "--no-tags", str(wt), f"+kiln/issue-{n}:{ref}"])
+    changed = [p for p in runner.run(["git", "-C", clone, "diff", "--name-only", "-z", "--no-renames",
+                                      f"origin/{run.default}...{ref}"]).split("\0") if p]
     if not changed:
         raise RuntimeError("run said done but changed nothing")
     bad = [p for p in changed if p.lower().startswith((".kiln/", ".github/", ".claude/"))
@@ -488,8 +510,8 @@ def finish_build(runner, cfg, run, d):
     if bad:
         raise RuntimeError(f"branch changes protected paths ({', '.join(bad[:3])}); not pushing")
     branch = f"kiln/issue-{n}"
-    runner.run(["git", "-C", str(wt), "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
-                "-u", "origin", branch])
+    runner.run(["git", "-C", clone, "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
+                "origin", f"{ref}:refs/heads/{branch}"])
     body = cfg.state_dir / f"pr-{repo.replace('/', '-')}-{n}.md"
     body.write_text(f"{read(d / 'record.md') or 'no record'}\n\nCloses #{n}")
     url = runner.run(["gh", "pr", "create", "--repo", repo, "--base", run.default, "--head", branch,
