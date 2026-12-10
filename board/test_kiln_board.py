@@ -347,13 +347,28 @@ def test_claim_precedes_everything(tmp_path):
     assert later and all(claim < i for i in later)
     clone, wt = str(tmp_path / "clone"), str(w.wt())
     assert not any("worktree" in c for c in calls)
-    steps = [["git", "clone", "--quiet", "--no-local", "--no-checkout", clone, wt],
-             ["git", "-C", wt, "fetch", "--quiet", "--no-tags", "origin",
+    steps = [["git", "init", "-q", wt],
+             ["git", "-C", wt, "fetch", "--no-tags", "-q", clone,
               "+refs/remotes/origin/main:refs/remotes/origin/main"],
-             ["git", "-C", wt, "switch", "--quiet", "-C", "kiln/issue-5", "origin/main"],
+             ["git", "-C", wt, "switch", "-q", "-c", "kiln/issue-5", "origin/main"],
              ["git", "-C", wt, "rev-parse", "HEAD"]]
+    assert not any(c[:2] == ["git", "clone"] for c in calls)
     assert [calls.index(c) for c in steps] == sorted(calls.index(c) for c in steps)
     assert kb.load_state(w.cfg.state_dir)["o/r#5"]["head"] == "abc"
+
+
+def test_existing_remote_branch_goes_to_needs_you_before_any_work(tmp_path):
+    w = World(tmp_path)
+    base = w.handler
+    w.f.handler = lambda a: "abc\trefs/heads/kiln/issue-5\n" if "ls-remote" in a else base(a)
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    assert ["git", "-C", str(w.cfg.repos["o/r"]), "ls-remote", "--heads", "origin",
+            "refs/heads/kiln/issue-5"] in w.f.calls
+    assert added(w.edits()[-1]) == "kiln:needs-you" and w.f.spawned == []
+    assert "branch kiln/issue-5 already exists on GitHub; close its PR and delete the branch to rebuild" \
+        in w.status_text()
+    assert not any(c[:2] == ["git", "init"] for c in w.f.calls)
 
 
 def test_hostile_text_only_in_request_md(tmp_path):
@@ -482,7 +497,7 @@ def test_list_failure_does_not_end_poll(tmp_path):
 
 
 def test_clone_failure_goes_to_needs_you(tmp_path):
-    w = World(tmp_path, fail={("git", "clone"): "fatal: boom"})
+    w = World(tmp_path, fail={("git", "init"): "fatal: boom"})
     w.issues["kiln"] = [issue()]
     w.poll()
     last = w.edits()[-1]
@@ -502,7 +517,7 @@ def push_call(w, n=5):
 
 def fetch_call(w, n=5):
     return ["git", "-C", str(w.cfg.repos["o/r"]), "fetch", "--no-tags", str(w.wt(n)),
-            f"+kiln/issue-{n}:refs/kiln/issue-{n}"]
+            f"+refs/heads/kiln/issue-{n}:refs/kiln/issue-{n}"]
 
 
 def planned(w, n=5, diff="src/a.py\n", record="# record"):

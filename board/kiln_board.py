@@ -460,17 +460,22 @@ def start_plan(runner, cfg, st, repo, issue):
         need_sandbox(cfg)
         clone = cfg.repos[repo]
         default = default_branch(runner, repo)
+        branch = f"kiln/issue-{n}"
+        if runner.run(["git", "-C", str(clone), "ls-remote", "--heads", "origin",
+                       f"refs/heads/{branch}"]).strip():
+            raise RuntimeError(f"branch {branch} already exists on GitHub; "
+                               "close its PR and delete the branch to rebuild")
         runner.run(["git", "-C", str(clone), "fetch", "origin"])
         wt = cfg.state_dir / "wt" / f"{repo.replace('/', '-')}-{n}"
         if wt.exists():
             shutil.rmtree(wt)
-        # a standalone clone: its .git is inside the work dir, so nothing a run does can reach
-        # the user's clone (hooks, config)
-        runner.run(["git", "clone", "--quiet", "--no-local", "--no-checkout", str(clone), str(wt)])
+        # a fresh repo holding only the default branch: no other ref, config or hook of the user's
+        # clone comes along, and its .git is inside the work dir
+        runner.run(["git", "init", "-q", str(wt)])
         g = ["git", "-C", str(wt)]
-        runner.run(g + ["fetch", "--quiet", "--no-tags", "origin",
+        runner.run(g + ["fetch", "--no-tags", "-q", str(clone),
                         f"+refs/remotes/origin/{default}:refs/remotes/origin/{default}"])
-        runner.run(g + ["switch", "--quiet", "-C", f"kiln/issue-{n}", f"origin/{default}"])
+        runner.run(g + ["switch", "-q", "-c", branch, f"origin/{default}"])
         data = load_state(cfg.state_dir)
         data.setdefault(f"{repo}#{n}", {})["head"] = runner.run(g + ["rev-parse", "HEAD"]).strip()
         save_state(cfg.state_dir, data)
@@ -542,7 +547,7 @@ def finish_build(runner, cfg, run, d):
     n, repo, wt = run.issue["number"], run.repo, run.wt
     clone, ref = str(cfg.repos[repo]), f"refs/kiln/issue-{n}"
     # bring the branch into the user's clone under refs/kiln/*; their branches stay untouched
-    runner.run(["git", "-C", clone, "fetch", "--no-tags", str(wt), f"+kiln/issue-{n}:{ref}"])
+    runner.run(["git", "-C", clone, "fetch", "--no-tags", str(wt), f"+refs/heads/kiln/issue-{n}:{ref}"])
     changed = [p for p in runner.run(["git", "-C", clone, "diff", "--name-only", "-z", "--no-renames",
                                       f"origin/{run.default}...{ref}"]).split("\0") if p]
     if not changed:
