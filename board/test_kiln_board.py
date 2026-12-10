@@ -16,7 +16,7 @@ class Fake:
 
     def __init__(self, handler=None):
         self.calls, self.spawned, self.procs, self.handler = [], [], [], handler
-        self.stdins = []
+        self.stdins, self.envs = [], []
 
     def run(self, args, cwd=None, stdin=None):
         self.calls.append(list(args))
@@ -24,7 +24,8 @@ class Fake:
         out = self.handler(list(args)) if self.handler else ""
         return "" if out is None else out
 
-    def spawn(self, args, cwd, log_path):
+    def spawn(self, args, cwd, log_path, env=None):
+        self.envs.append(env)
         self.spawned.append((list(args), cwd, log_path))
         self.calls.append(list(args))
         self.procs.append(FakeProc())
@@ -133,10 +134,16 @@ def test_status_post_then_patch(tmp_path):
     assert all("--edit-last" not in c for c in f.calls)
 
 
-GIT_READ = ["Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)",
-            "Bash(git ls-files:*)"]
+GIT_READ = ["Bash(git status:*)", "Bash(git ls-files:*)"]
+SANDBOX = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True}}
+SAFE = ["--setting-sources", "project", "--settings", json.dumps(SANDBOX)]
+
+
+@pytest.fixture(autouse=True)
+def have_sandbox(monkeypatch):
+    monkeypatch.setattr(kb.shutil, "which", lambda x: "/usr/bin/" + x)
 GIT_BUILD = [f"Bash(git {c}:*)" for c in (
-    "add", "commit", "status", "diff", "log", "show", "switch", "merge", "worktree",
+    "add", "commit", "status", "diff", "log", "show", "switch", "merge",
     "rev-parse", "ls-files", "restore")]
 
 
@@ -144,7 +151,7 @@ def test_claude_argv_plan_is_read_only_git_and_no_handbook_commands(tmp_path):
     cfg = kb.Config(Path("/k"), {}, 60, 2, tmp_path, 7878, None)
     argv = kb.claude_argv(cfg, "PROMPT", (ROOT / "CLAUDE.md").read_text(), "plan")
     assert argv == ["claude", "-p", "PROMPT", "--plugin-dir", "/k", "--permission-mode",
-                    "acceptEdits", "--allowedTools", *GIT_READ]
+                    "acceptEdits", *SAFE, "--allowedTools", *GIT_READ]
     assert "Bash(git:*)" not in argv and not any("pytest" in x for x in argv)
 
 
@@ -152,7 +159,7 @@ def test_claude_argv_build_lists_git_subcommands_and_denies_push(tmp_path):
     cfg = kb.Config(Path("/k"), {}, 60, 2, tmp_path, 7878, None)
     argv = kb.claude_argv(cfg, "PROMPT", (ROOT / "CLAUDE.md").read_text(), "build")
     assert argv == [
-        "claude", "-p", "PROMPT", "--plugin-dir", "/k", "--permission-mode", "acceptEdits",
+        "claude", "-p", "PROMPT", "--plugin-dir", "/k", "--permission-mode", "acceptEdits", *SAFE,
         "--allowedTools", *GIT_BUILD,
         "Bash(uv run --with ruff ruff check board:*)",
         "Bash(uv run --with pytest pytest -q board:*)",
@@ -160,6 +167,28 @@ def test_claude_argv_build_lists_git_subcommands_and_denies_push(tmp_path):
         "--disallowedTools", "Bash(git push:*)", "Bash(git config:*)", "Bash(git remote:*)",
     ]
     assert "Bash(git:*)" not in argv
+
+
+def test_stages_run_sandboxed_with_project_settings_only(tmp_path):
+    cfg = kb.Config(Path("/k"), {}, 60, 2, tmp_path, 7878, None)
+    for kind in ("plan", "build"):
+        argv = kb.claude_argv(cfg, "P", "", kind)
+        assert argv[argv.index("--setting-sources") + 1] == "project"
+        assert json.loads(argv[argv.index("--settings") + 1]) == SANDBOX
+
+
+def test_spawn_sets_tmpdir_inside_work_dir_and_needs_sandbox_tools(tmp_path, monkeypatch):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    w.poll()
+    assert w.f.envs[0]["TMPDIR"] == str(w.wt() / ".kiln" / "tmp")
+    assert (w.wt() / ".kiln" / "tmp").is_dir()
+    w2 = World(tmp_path / "b")
+    monkeypatch.setattr(kb.shutil, "which", lambda x: None if x == "socat" else "/usr/bin/" + x)
+    w2.issues["kiln"] = [issue()]
+    w2.poll()
+    assert w2.f.spawned == [] and added(w2.edits()[-1]) == "kiln:needs-you"
+    assert "install bubblewrap and socat" in w2.status_text()
 
 
 def test_claude_argv_override_and_no_handbook(tmp_path):

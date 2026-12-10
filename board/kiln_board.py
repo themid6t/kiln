@@ -7,8 +7,10 @@
 import argparse
 import fcntl
 import json
+import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -43,11 +45,11 @@ class Runner:
             raise RunError(args, p.stderr.strip())
         return p.stdout
 
-    def spawn(self, args, cwd, log_path):
+    def spawn(self, args, cwd, log_path, env=None):
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         log = open(log_path, "ab")  # noqa: SIM115 (child owns it)
         return subprocess.Popen(args, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL, env=env)
 
 
 @dataclass
@@ -164,9 +166,25 @@ def _status(runner, state_dir, repo, n, text):
     save_state(state_dir, data)
 
 
-GIT_PLAN = ("log", "show", "diff", "status", "ls-files")
-GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge", "worktree",
+# Read/Grep/Glob cover the rest; git log/show/diff accept --output=<path>, a write anywhere
+GIT_PLAN = ("status", "ls-files")
+GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge",
              "rev-parse", "ls-files", "restore")
+# Bash may only write inside the work dir (and $TMPDIR, which we point there); never fall back
+SANDBOX = json.dumps({"sandbox": {"enabled": True, "allowUnsandboxedCommands": False,
+                                  "failIfUnavailable": True}})
+
+
+def spawn_env(wt):
+    tmp = Path(wt) / ".kiln" / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    return {**os.environ, "TMPDIR": str(tmp)}
+
+
+def need_sandbox(cfg):
+    if cfg.claude_args is None and sys.platform.startswith("linux") \
+            and not (shutil.which("bwrap") and shutil.which("socat")):
+        raise RuntimeError("the sandbox is unavailable: install bubblewrap and socat")
 NEVER = ("Bash(git push:*)", "Bash(git config:*)", "Bash(git remote:*)")
 
 
@@ -175,7 +193,8 @@ def claude_argv(cfg, prompt, handbook_text, kind):
     if cfg.claude_args is not None:
         return ["claude", "-p", prompt, *cfg.claude_args]
     base = ["claude", "-p", prompt, "--plugin-dir", str(cfg.plugin_dir),
-            "--permission-mode", "acceptEdits"]
+            "--permission-mode", "acceptEdits", "--setting-sources", "project",
+            "--settings", SANDBOX]
     if kind == "plan":
         return base + ["--allowedTools", *(f"Bash(git {c}:*)" for c in GIT_PLAN)]
     allowed = [f"Bash(git {c}:*)" for c in GIT_BUILD]
@@ -409,6 +428,7 @@ def start_plan(runner, cfg, st, repo, issue):
         log(f"{repo}#{n}: claim failed, will retry: {e}")
         return
     try:
+        need_sandbox(cfg)
         clone = cfg.repos[repo]
         default = default_branch(runner, repo)
         runner.run(["git", "-C", str(clone), "fetch", "origin"])
@@ -424,7 +444,7 @@ def start_plan(runner, cfg, st, repo, issue):
             (d / stale).unlink(missing_ok=True)
         argv = claude_argv(cfg, f"/kiln:run --plan-only {slug}", handbook_text(runner, clone, default), "plan")
         log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-plan.log"
-        proc = runner.spawn(argv, wt, log_path)
+        proc = runner.spawn(argv, wt, log_path, spawn_env(wt))
         st.running[f"{repo}#{n}"] = Run(proc, "plan", repo, issue, wt, slug)
         status(runner, cfg.state_dir, repo, n, "planning")
     except Exception as e:  # noqa: BLE001
@@ -443,13 +463,14 @@ def start_build(runner, cfg, st, repo, issue):
     except RunError as e:
         return log(f"{repo}#{n}: claim failed, will retry: {e}")
     try:
+        need_sandbox(cfg)
         for stale in ("stage", "result"):
             (d / stale).unlink(missing_ok=True)
         clone = cfg.repos[repo]
         default = default_branch(runner, repo)
         argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default), "build")
         log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-build.log"
-        proc = runner.spawn(argv, wt, log_path)
+        proc = runner.spawn(argv, wt, log_path, spawn_env(wt))
         st.running[f"{repo}#{n}"] = Run(proc, "build", repo, issue, wt, slug, default=default)
         status(runner, cfg.state_dir, repo, n, "building")
     except Exception as e:  # noqa: BLE001
@@ -506,7 +527,7 @@ def reap(runner, cfg, st):
             del st.running[key]
             result = (read(d / "result") or "").strip()
             if result != "done":
-                reason = clean_line(result) or f"claude exited with code {code} and wrote no result"
+                reason = clean_line(result) or f"claude exited with code {code} and wrote no result (sandbox needs bubblewrap and socat?)"
                 fail(runner, cfg, st, run.repo, run.issue, reason)
             elif run.kind == "plan":
                 finish_plan(runner, cfg, run, d)
