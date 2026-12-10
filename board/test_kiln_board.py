@@ -140,7 +140,6 @@ def test_claude_argv_override_and_no_handbook(tmp_path):
     assert kb.claude_argv(cfg, "P", "")[-1] == "Bash(git:*)"
 
 
-# ---- task 2: poll, claim, plan ----
 
 HANDBOOK = "## Kiln\n- test: pytest -q\n"
 LIST_JSON = "number,title,body,labels,url,updatedAt"
@@ -266,7 +265,6 @@ def test_kiln_plus_approved_is_planned_not_built(tmp_path):
     w.poll()
     assert len(w.f.spawned) == 1 and "--plan-only" in " ".join(w.f.spawned[0][0])
     assert w.edits()[0][-1] == "kiln,kiln:approved"  # approval dropped by the claim
-    # plan lands
     (w.wt() / ".kiln/issue-5").mkdir(parents=True, exist_ok=True)
     (w.wt() / ".kiln/issue-5/plan.md").write_text("# plan")
     (w.wt() / ".kiln/issue-5/result").write_text("done\n")
@@ -344,7 +342,6 @@ def test_worktree_add_failure_goes_to_needs_you(tmp_path):
     assert w.f.spawned == []
 
 
-# ---- task 3: approve, build, PR, recovery ----
 
 PR_URL = "https://github.com/o/r/pull/9"
 
@@ -501,7 +498,6 @@ def test_once_waits_for_runs(tmp_path):
     assert added(w.edits()[-1]) == "kiln:waiting"
 
 
-# ---- task 4: web view ----
 
 @pytest.fixture
 def api(tmp_path):
