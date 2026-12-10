@@ -9,6 +9,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -175,6 +176,7 @@ class Run:
     wt: Path
     slug: str
     stage: str | None = None
+    default: str = ""
 
 
 @dataclass
@@ -235,14 +237,21 @@ def handle(runner, cfg, st, repo, issue):
     """The one entry point for an issue; a webhook could call this later."""
     key = f"{repo}#{issue['number']}"
     labels = {x["name"] for x in issue["labels"]}
+    live = st.running.get(key)
     if "kiln" in labels:
-        if key in st.running or len(st.running) >= cfg.max_runs:
+        if live or len(st.running) >= cfg.max_runs:
             return
         start_plan(runner, cfg, st, repo, issue)
-    elif "kiln:approved" in labels and key in st.running and st.running[key].kind == "plan":
-        # plan gate: approval only counts once the plan is posted
-        runner.run(["gh", "issue", "edit", str(issue["number"]), "--repo", repo,
-                    "--remove-label", "kiln:approved"])
+    elif live:
+        if "kiln:approved" in labels and live.kind == "plan":
+            # plan gate: approval only counts once the plan is posted
+            runner.run(["gh", "issue", "edit", str(issue["number"]), "--repo", repo,
+                        "--remove-label", "kiln:approved"])
+    elif labels & {"kiln:planning", "kiln:building"}:
+        fail(runner, cfg, st, repo, issue,
+             "watcher restarted mid-run; re-add kiln or kiln:approved")
+    elif "kiln:approved" in labels and len(st.running) < cfg.max_runs:
+        start_build(runner, cfg, st, repo, issue)
 
 
 def default_branch(runner, repo):
@@ -287,6 +296,55 @@ def start_plan(runner, cfg, st, repo, issue):
         fail(runner, cfg, st, repo, issue, str(e))
 
 
+def start_build(runner, cfg, st, repo, issue):
+    n = issue["number"]
+    slug = f"issue-{n}"
+    wt = cfg.state_dir / "wt" / f"{repo.replace('/', '-')}-{n}"
+    d = wt / ".kiln" / slug
+    if not (d / "plan.md").exists():
+        return fail(runner, cfg, st, repo, issue, "no plan; re-add kiln")
+    try:
+        set_state(runner, repo, issue, "kiln:building")
+    except RunError as e:
+        return log(f"{repo}#{n}: claim failed, will retry: {e}")
+    try:
+        for stale in ("stage", "result"):
+            (d / stale).unlink(missing_ok=True)
+        clone = cfg.repos[repo]
+        default = default_branch(runner, repo)
+        argv = claude_argv(cfg, f"/kiln:run --from-plan {slug}", handbook_text(runner, clone, default))
+        log_path = cfg.state_dir / "logs" / f"{repo.replace('/', '-')}-{n}-build.log"
+        proc = runner.spawn(argv, wt, log_path)
+        st.running[f"{repo}#{n}"] = Run(proc, "build", repo, issue, wt, slug, default=default)
+        status(runner, cfg.state_dir, repo, n, "building")
+    except Exception as e:  # noqa: BLE001
+        fail(runner, cfg, st, repo, issue, str(e))
+
+
+def finish_build(runner, cfg, run, d):
+    n, repo, wt = run.issue["number"], run.repo, run.wt
+    changed = runner.run(["git", "-C", str(wt), "diff", "--name-only",
+                          f"origin/{run.default}...HEAD"]).split()
+    if not changed:
+        raise RuntimeError("run said done but changed nothing")
+    if any(p.startswith(".kiln/") for p in changed):
+        raise RuntimeError("branch changes files under .kiln/; not pushing")
+    branch = f"kiln/issue-{n}"
+    runner.run(["git", "-C", str(wt), "push", "-u", "origin", branch])
+    body = cfg.state_dir / f"pr-{repo.replace('/', '-')}-{n}.md"
+    body.write_text(f"{read(d / 'record.md') or 'no record'}\n\nCloses #{n}")
+    url = runner.run(["gh", "pr", "create", "--repo", repo, "--base", run.default, "--head", branch,
+                      "--title", f"kiln: issue #{n}", "--body-file", str(body)]).strip()
+    data = load_state(cfg.state_dir)
+    data.setdefault(f"{repo}#{n}", {})["pr"] = url
+    save_state(cfg.state_dir, data)
+    set_state(runner, repo, run.issue, "kiln:pr")
+    try:
+        status(runner, cfg.state_dir, repo, n, f"PR opened: {url}")
+    except RunError as e:
+        log(f"{repo}#{n}: PR opened but status update failed: {e}")
+
+
 def read(path):
     try:
         return Path(path).read_text()
@@ -314,6 +372,8 @@ def reap(runner, cfg, st):
                 fail(runner, cfg, st, run.repo, run.issue, reason)
             elif run.kind == "plan":
                 finish_plan(runner, cfg, run, d)
+            else:
+                finish_build(runner, cfg, run, d)
         except Exception as e:  # noqa: BLE001
             fail(runner, cfg, st, run.repo, run.issue, str(e))
 
@@ -326,6 +386,27 @@ def finish_plan(runner, cfg, run, d):
                 "-F", f"body=@{d / 'plan.md'}"])
     set_state(runner, run.repo, run.issue, "kiln:waiting")
     status(runner, cfg.state_dir, run.repo, n, "plan posted: add the `kiln:approved` label to build it")
+
+
+def cycle(runner, cfg, st):
+    poll(runner, cfg, st)
+    reap(runner, cfg, st)
+
+
+def watch(runner, cfg, st):
+    try:
+        while True:
+            cycle(runner, cfg, st)
+            time.sleep(cfg.poll_seconds)
+    except KeyboardInterrupt:
+        log("stopped; in-flight issues become kiln:needs-you on next start")
+
+
+def once(runner, cfg, st, sleep=time.sleep):
+    cycle(runner, cfg, st)
+    while st.running:
+        sleep(2)
+        reap(runner, cfg, st)
 
 
 def main(argv=None):
@@ -341,7 +422,7 @@ def main(argv=None):
     if args.cmd == "setup":
         setup(runner, cfg)
     else:
-        raise SystemExit(f"{args.cmd}: not implemented yet")
+        (watch if args.cmd == "watch" else once)(runner, cfg, State())
 
 
 if __name__ == "__main__":

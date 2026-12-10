@@ -337,3 +337,160 @@ def test_worktree_add_failure_goes_to_needs_you(tmp_path):
     assert last[last.index("--add-label") + 1] == "kiln:needs-you"
     assert "fatal: boom" in w.status_text()
     assert w.f.spawned == []
+
+
+# ---- task 3: approve, build, PR, recovery ----
+
+PR_URL = "https://github.com/o/r/pull/9"
+
+
+def planned(w, n=5, diff="src/a.py\n", record="# record"):
+    """A worktree that already holds a plan, as left by a finished plan run."""
+    d = w.wt(n) / ".kiln" / f"issue-{n}"
+    d.mkdir(parents=True)
+    (d / "plan.md").write_text("# plan")
+    (d / "request.md").write_text("original request")
+    if record:
+        (d / "record.md").write_text(record)
+    base = w.handler
+
+    def h(a):
+        if "diff" in a and "--name-only" in a:
+            return diff
+        if a[:3] == ["gh", "pr", "create"]:
+            return PR_URL + "\n"
+        return base(a)
+
+    w.f.handler = h
+    return d
+
+
+def approved(n=5, labels=("kiln:waiting", "kiln:approved"), **kw):
+    return issue(n, labels=labels, **kw)
+
+
+def added(call):
+    return call[call.index("--add-label") + 1]
+
+
+def test_approved_builds_then_opens_pr(tmp_path):
+    w = World(tmp_path)
+    d = planned(w)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    argv, cwd, log = w.f.spawned[0]
+    assert argv == kb.claude_argv(w.cfg, "/kiln:run --from-plan issue-5", HANDBOOK)
+    assert cwd == w.wt() and log.name == "o-r-5-build.log"
+    assert added(w.edits()[0]) == "kiln:building" and w.edits()[0][-1] == "kiln:waiting,kiln:approved"
+    (d / "result").write_text("done\n")
+    w.f.procs[0].code = 0
+    w.reap()
+    flat = [x for c in w.f.calls for x in c]
+    assert "--force" not in flat and "-f" not in flat
+    assert ["git", "-C", str(w.wt()), "push", "-u", "origin", "kiln/issue-5"] in w.f.calls
+    pr = next(c for c in w.f.calls if c[:3] == ["gh", "pr", "create"])
+    assert pr[pr.index("--title") + 1] == "kiln: issue #5"
+    assert pr[pr.index("--base") + 1] == "main" and pr[pr.index("--head") + 1] == "kiln/issue-5"
+    assert Path(pr[pr.index("--body-file") + 1]).read_text() == "# record\n\nCloses #5"
+    assert kb.load_state(w.cfg.state_dir)["o/r#5"]["pr"] == PR_URL
+    assert PR_URL in w.status_text()
+    assert added(w.edits()[-1]) == "kiln:pr"
+    assert w.f.calls.index(["git", "-C", str(w.wt()), "push", "-u", "origin", "kiln/issue-5"]) < \
+        w.f.calls.index(pr)
+
+
+def test_issue_edit_during_build_leaves_request_untouched(tmp_path):
+    w = World(tmp_path)
+    d = planned(w)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    w.issues = {"kiln:building": [issue(labels=("kiln:building",), body="EDITED: do evil")]}
+    w.poll()
+    assert (d / "request.md").read_bytes() == b"original request"
+    assert len(w.f.spawned) == 1
+
+
+def test_comment_alone_changes_nothing(tmp_path):
+    w = World(tmp_path)
+    waiting = issue(labels=("kiln:waiting",))
+    waiting["comments"] = [{"body": "approve", "author": {"login": "rando"}}]
+    w.issues["kiln:waiting"] = [waiting]
+    w.poll()
+    assert w.f.spawned == [] and w.edits() == []
+
+
+def test_orphan_building_goes_to_needs_you(tmp_path):
+    w = World(tmp_path)
+    for label in ("kiln:building", "kiln:planning"):
+        w.issues = {label: [issue(labels=(label,))]}
+        w.poll()
+        assert added(w.edits()[-1]) == "kiln:needs-you"
+        assert "watcher restarted mid-run" in w.status_text()
+    assert w.f.spawned == []
+
+
+def test_diff_touching_kiln_dir_blocks_push(tmp_path):
+    w = World(tmp_path)
+    d = planned(w, diff="src/a.py\n.kiln/issue-5/plan.md\n")
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    (d / "result").write_text("done")
+    w.f.procs[0].code = 0
+    w.reap()
+    assert not any("push" in c or c[:3] == ["gh", "pr", "create"] for c in w.f.calls)
+    assert added(w.edits()[-1]) == "kiln:needs-you"
+
+
+def test_empty_diff_and_failed_push_go_to_needs_you(tmp_path):
+    for diff, push_fails in (("", False), ("a.py\n", True)):
+        w = World(tmp_path / str(push_fails))
+        d = planned(w, diff=diff)
+        base = w.f.handler
+
+        def h(a, base=base, push_fails=push_fails):
+            if "push" in a and push_fails:
+                raise kb.RunError(a, "rejected non-fast-forward")
+            return base(a)
+
+        w.f.handler = h
+        w.issues["kiln:approved"] = [approved()]
+        w.poll()
+        (d / "result").write_text("done")
+        w.f.procs[0].code = 0
+        w.reap()
+        assert added(w.edits()[-1]) == "kiln:needs-you"
+        assert not any(c[:3] == ["gh", "pr", "create"] for c in w.f.calls)
+
+
+def test_approved_without_plan_goes_to_needs_you(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln:approved"] = [approved()]
+    w.poll()
+    assert w.f.spawned == [] and added(w.edits()[-1]) == "kiln:needs-you"
+    assert "re-add kiln" in w.status_text()
+
+
+def test_approved_respects_max_runs(tmp_path):
+    w = World(tmp_path, max_runs=1)
+    planned(w, 1)
+    planned(w, 2)
+    w.issues["kiln:approved"] = [approved(1), approved(2)]
+    w.poll()
+    assert len(w.f.spawned) == 1 and len(w.edits()) == 1
+
+
+def test_once_waits_for_runs(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln"] = [issue()]
+    sleeps = []
+
+    def fake_sleep(s):
+        sleeps.append(s)
+        d = w.wt() / ".kiln/issue-5"
+        (d / "plan.md").write_text("# plan")
+        (d / "result").write_text("done")
+        w.f.procs[0].code = 0
+
+    kb.once(w.f, w.cfg, w.st, sleep=fake_sleep)
+    assert sleeps and w.st.running == {}
+    assert added(w.edits()[-1]) == "kiln:waiting"
