@@ -68,6 +68,7 @@ class Config:
     claude_args: list | None
     allowed_users: list = field(default_factory=list)  # may label without repo write access
     allowed_domains: list = field(default_factory=lambda: list(DEFAULT_DOMAINS))
+    run_timeout_minutes: int = 60
 
 
 def load_config(path):
@@ -90,6 +91,7 @@ def load_config(path):
         claude_args=raw.get("claude_args"),
         allowed_users=raw.get("allowed_users", []),
         allowed_domains=raw.get("allowed_domains", list(DEFAULT_DOMAINS)),
+        run_timeout_minutes=raw.get("run_timeout_minutes", 60),
     )
 
 
@@ -274,6 +276,7 @@ class Run:
     stage: str | None = None
     default: str = ""
     tmp: str = ""
+    started: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -597,11 +600,12 @@ def finish_build(runner, cfg, run):
            or p.lower().rsplit("/", 1)[-1] == "claude.md"]
     if bad:
         raise RuntimeError(f"branch changes protected paths ({', '.join(bad[:3])}); not pushing")
+    record = read(wt, f".kiln/{run.slug}/record.md") or "no record"  # fails here, before any push
     branch = f"kiln/issue-{n}"
     runner.run(["git", "-C", clone, "-c", "core.hooksPath=/dev/null", "push", "--no-verify",
                 "origin", f"{ref}:refs/heads/{branch}"])
     body = cfg.state_dir / f"pr-{repo.replace('/', '-')}-{n}.md"
-    body.write_text(f"{read(wt, f'.kiln/{run.slug}/record.md') or 'no record'}\n\nCloses #{n}")
+    body.write_text(f"{record}\n\nCloses #{n}")
     url = runner.run(["gh", "pr", "create", "--repo", repo, "--base", run.default, "--head", branch,
                       "--title", f"kiln: issue #{n}", "--body-file", str(body)]).strip()
     data = load_state(cfg.state_dir)
@@ -621,25 +625,30 @@ class UnsafeFile(Exception):
 
 def read(root, rel):
     """Text of `rel` under the work dir `root`, or None if absent. Anything a run could have
-    planted (a symlink in any component, a FIFO, a huge file) raises UnsafeFile instead."""
-    cur = os.path.realpath(root)
-    parts = rel.split("/")
-    for i, name in enumerate(parts):
-        cur = os.path.join(cur, name)
-        try:
-            mode = os.lstat(cur).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        if stat.S_ISLNK(mode) or not (stat.S_ISREG if i == len(parts) - 1 else stat.S_ISDIR)(mode):
-            raise UnsafeFile(f"unsafe file: {rel}")
+    planted (a symlink in any component, a FIFO, a hard link, a huge file) raises UnsafeFile.
+    Each component is opened relative to its parent's fd with O_NOFOLLOW, so nothing can be
+    swapped between check and use."""
+    bad = UnsafeFile(f"unsafe file: {rel}")
+    fds = []
     try:
-        fd = os.open(cur, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        raise UnsafeFile(f"unsafe file: {rel}") from None
-    with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise UnsafeFile(f"unsafe file: {rel}")
-        data = f.read(MAX_READ + 1)
+        *dirs, last = rel.split("/")
+        try:
+            fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+            for name in dirs:
+                fds.append(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fds[-1]))
+            fds.append(os.open(last, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        except FileNotFoundError:
+            return None
+        except OSError:  # a symlink (ELOOP) or a file where a directory belongs
+            raise bad from None
+        st_ = os.fstat(fds[-1])
+        if not stat.S_ISREG(st_.st_mode) or st_.st_nlink != 1:
+            raise bad
+        with os.fdopen(os.dup(fds[-1]), "rb") as f:
+            data = f.read(MAX_READ + 1)
+    finally:
+        for fd in fds:
+            os.close(fd)
     if len(data) > MAX_READ:
         raise UnsafeFile(f"unsafe file (too big): {rel}")
     return data.decode(errors="replace")
@@ -657,12 +666,15 @@ def reap(runner, cfg, st):
                        f"{'planning' if run.kind == 'plan' else 'building'}: `{clean_line(stage)}`")
             code = run.proc.poll()
             if code is None:
+                if time.monotonic() - run.started > cfg.run_timeout_minutes * 60:
+                    fail(runner, cfg, st, run.repo, run.issue,
+                         f"run took longer than {cfg.run_timeout_minutes} minutes")
                 continue
             del st.running[key]
             shutil.rmtree(run.tmp, ignore_errors=True)
             result = (read(run.wt, rel + "result") or "").strip()
             if result != "done":
-                reason = clean_line(result) or f"claude exited with code {code} and wrote no result (sandbox needs bubblewrap and socat?)"
+                reason = clean_line(result) or f"claude exited with code {code} and wrote no result (sandbox needs bubblewrap and socat? or Claude sign-in expired: run `claude auth login`)"
                 fail(runner, cfg, st, run.repo, run.issue, reason)
             elif run.kind == "plan":
                 finish_plan(runner, cfg, run)

@@ -1327,3 +1327,85 @@ def test_board_json_never_shows_a_symlink_target(tmp_path):
     (d / "plan.md").symlink_to(tmp_path / "secret.txt")
     w.poll()
     assert "TOP-SECRET" not in json.dumps(kb.board_json(w.cfg, w.st))
+
+
+def test_parent_swapped_for_symlink_after_check_is_not_followed(tmp_path, monkeypatch):
+    import os
+    root = tmp_path / "wt"
+    (root / ".kiln/issue-5").mkdir(parents=True)
+    (root / ".kiln/issue-5/stage").write_text("fine")
+    other = tmp_path / "other/issue-5"
+    other.mkdir(parents=True)
+    (other / "stage").write_text("TOP-SECRET")
+    real = os.open
+
+    def swap(p, *a, **k):  # a run swaps the parent for a symlink just before it is opened
+        if p == ".kiln" and not (root / ".kiln").is_symlink():
+            (root / ".kiln").rename(tmp_path / "moved")
+            (root / ".kiln").symlink_to(tmp_path / "other")
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(os, "open", swap)
+    with pytest.raises(kb.UnsafeFile):
+        kb.read(root, ".kiln/issue-5/stage")
+
+
+def test_hard_linked_file_is_refused(tmp_path):
+    import os
+    (tmp_path / "secret.txt").write_text("TOP-SECRET")
+    (tmp_path / ".kiln").mkdir()
+    os.link(tmp_path / "secret.txt", tmp_path / ".kiln/stage")
+    with pytest.raises(kb.UnsafeFile):
+        kb.read(tmp_path, ".kiln/stage")
+
+
+def test_unsafe_record_is_found_before_anything_is_pushed(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln:approved"] = [approved()]
+    d = planned(w, record=None)
+    (tmp_path / "secret.txt").write_text("TOP-SECRET")
+    w.poll()
+    (d / "record.md").symlink_to(tmp_path / "secret.txt")
+    w.f.procs[0].code = 0
+    (d / "result").write_text("done")
+    w.reap()
+    assert not any("push" in c for c in w.f.calls)
+
+
+def test_run_over_its_deadline_is_failed_and_terminated(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln:approved"] = [approved()]
+    planned(w)
+    w.poll()
+    proc = w.f.procs[0]
+    w.st.running["o/r#5"].started -= 61 * 60
+    w.reap()
+    assert proc.terminated and w.st.running == {}
+    assert added(w.edits()[-1]) == "kiln:needs-you" and "longer than 60 minutes" in w.status_text()
+
+
+def test_run_within_deadline_keeps_running(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln:approved"] = [approved()]
+    planned(w)
+    w.poll()
+    w.st.running["o/r#5"].started -= 59 * 60
+    w.reap()
+    assert "o/r#5" in w.st.running
+
+
+def test_run_timeout_config(tmp_path):
+    p = write_cfg(tmp_path, 'plugin_dir = "~/kiln"\nrun_timeout_minutes = 5\n[repos]\n"o/r" = "~/r"\n')
+    assert kb.load_config(p).run_timeout_minutes == 5
+    p = write_cfg(tmp_path, 'plugin_dir = "~/kiln"\n[repos]\n"o/r" = "~/r"\n')
+    assert kb.load_config(p).run_timeout_minutes == 60
+
+
+def test_silent_exit_reason_mentions_expired_sign_in(tmp_path):
+    w = World(tmp_path)
+    w.issues["kiln:approved"] = [approved()]
+    planned(w)
+    w.poll()
+    w.f.procs[0].code = 1
+    w.reap()
+    assert "claude auth login" in w.status_text()
