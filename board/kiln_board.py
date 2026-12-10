@@ -53,7 +53,7 @@ class Runner:
                                 stdin=subprocess.DEVNULL, env=env)
 
 
-DEFAULT_DOMAINS = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
+DEFAULT_DOMAINS = ["pypi.org", "files.pythonhosted.org"]
 
 
 @dataclass
@@ -178,10 +178,13 @@ GIT_BUILD = ("add", "commit", "status", "diff", "log", "show", "switch", "merge"
              "rev-parse", "ls-files", "restore")
 # Bash may only write inside the work dir (and $TMPDIR, a short private dir: sandbox sockets live
 # there and Linux caps socket paths at 108 bytes); never fall back
-def sandbox_settings(cfg):
-    return json.dumps({"sandbox": {"enabled": True, "allowUnsandboxedCommands": False,
-                                   "failIfUnavailable": True,
-                                   "network": {"allowedDomains": cfg.allowed_domains}}})
+# The build stage auto-allows sandboxed Bash (the sandbox is its boundary); deny rules still apply.
+def sandbox_settings(cfg, auto_allow=False):
+    sb = {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
+          "network": {"allowedDomains": cfg.allowed_domains}}
+    if auto_allow:
+        sb["autoAllowBashIfSandboxed"] = True
+    return json.dumps({"sandbox": sb})
 
 
 def cache_dir(cfg, repo):
@@ -210,7 +213,7 @@ def claude_argv(cfg, prompt, handbook_text, kind, cache=None):
         return ["claude", "-p", prompt, *cfg.claude_args]
     base = ["claude", "-p", prompt, "--plugin-dir", str(cfg.plugin_dir),
             "--permission-mode", "acceptEdits", "--setting-sources", "project",
-            "--settings", sandbox_settings(cfg)]
+            "--settings", sandbox_settings(cfg, kind == "build")]
     if cache:
         base += ["--add-dir", str(cache)]
     if kind == "plan":

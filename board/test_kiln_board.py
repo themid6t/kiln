@@ -136,7 +136,9 @@ def test_status_post_then_patch(tmp_path):
 
 GIT_READ = ["Bash(git status:*)", "Bash(git ls-files:*)"]
 SANDBOX = {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
-                      "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]}}}
+                      "network": {"allowedDomains": ["pypi.org", "files.pythonhosted.org"]}}}
+SAFE_BUILD = ["--setting-sources", "project", "--settings", json.dumps(
+    {"sandbox": {**SANDBOX["sandbox"], "autoAllowBashIfSandboxed": True}})]
 SAFE = ["--setting-sources", "project", "--settings", json.dumps(SANDBOX)]
 
 
@@ -160,7 +162,7 @@ def test_claude_argv_build_lists_git_subcommands_and_denies_push(tmp_path):
     cfg = kb.Config(Path("/k"), {}, 60, 2, tmp_path, 7878, None)
     argv = kb.claude_argv(cfg, "PROMPT", (ROOT / "CLAUDE.md").read_text(), "build")
     assert argv == [
-        "claude", "-p", "PROMPT", "--plugin-dir", "/k", "--permission-mode", "acceptEdits", *SAFE,
+        "claude", "-p", "PROMPT", "--plugin-dir", "/k", "--permission-mode", "acceptEdits", *SAFE_BUILD,
         "--allowedTools", *GIT_BUILD,
         "Bash(uv run --with ruff ruff check board:*)",
         "Bash(uv run --with pytest pytest -q board:*)",
@@ -175,7 +177,8 @@ def test_stages_run_sandboxed_with_project_settings_only(tmp_path):
     for kind in ("plan", "build"):
         argv = kb.claude_argv(cfg, "P", "", kind)
         assert argv[argv.index("--setting-sources") + 1] == "project"
-        assert json.loads(argv[argv.index("--settings") + 1]) == SANDBOX
+        want = {"sandbox": {**SANDBOX["sandbox"], **({"autoAllowBashIfSandboxed": True} if kind == "build" else {})}}
+        assert json.loads(argv[argv.index("--settings") + 1]) == want
 
 
 def test_spawn_sets_short_private_tmpdir_removed_on_reap_and_needs_sandbox_tools(tmp_path, monkeypatch):
@@ -211,7 +214,7 @@ def test_spawn_gives_both_stages_a_per_repo_package_cache(tmp_path):
 def test_allowed_domains_config_default_and_override(tmp_path):
     f = tmp_path / "b.toml"
     f.write_text('plugin_dir="/k"\n[repos]\n"o/r"="/c"\n')
-    assert kb.load_config(f).allowed_domains == ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
+    assert kb.load_config(f).allowed_domains == ["pypi.org", "files.pythonhosted.org"]
     f.write_text('plugin_dir="/k"\nallowed_domains=["a.b"]\n[repos]\n"o/r"="/c"\n')
     cfg = kb.load_config(f)
     assert cfg.allowed_domains == ["a.b"]
